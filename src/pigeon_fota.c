@@ -249,6 +249,11 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
 
   int err = pigeon_fota_check_geometry(info);
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  if (!err) {
+    err = pigeon_transport_firmware_target(info->sha256);
+  }
+#endif
   if (err) {
     return err;
   }

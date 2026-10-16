@@ -186,10 +186,9 @@ size_t pigeon_log_take(uint8_t *out, size_t room);
 
 #if defined(CONFIG_PIGEON_FOTA)
 /*
- * Implemented only by pigeon_https.c: CONFIG_PIGEON_FOTA depends on the
- * HTTPS, MQTT or NIDD (dedicated CID) connector, and the image comes over
- * HTTPS whichever it is (no CoAP download transport yet). Issues
- * a device-authed HTTP Range GET against <endpoint>/firmware for
+ * Implemented by pigeon_https.c, or by pigeon_nidd.c under
+ * CONFIG_PIGEON_FOTA_TRANSPORT_NIDD (see the note after this one). On HTTPS
+ * it issues a device-authed HTTP Range GET against <endpoint>/firmware for
  * [offset, offset+buf_len) and copies whatever body bytes come back into
  * buf. *out_len is set to the number of bytes actually written to buf
  * (may be less than buf_len, e.g. on the final chunk). *out_total is set
@@ -211,6 +210,17 @@ int pigeon_transport_download_firmware(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
     struct pigeon_http_result *res
 );
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+/*
+ * Names the image the NIDD fetch asks for, by its sha256 as 64 lowercase hex characters, which a
+ * FOTA_REQ carries and the HTTPS route does not need; -EINVAL for anything else.
+ * pigeon_fota_apply() calls it before its first download. The NIDD fetch fills buf exactly or
+ * fails: -ETIMEDOUT when no reply came after CONFIG_PIGEON_NIDD_FOTA_SENDS requests, -ENOENT
+ * when the platform answered FOTA_NONE (no such image), never -EAGAIN; res is zeroed.
+ */
+int pigeon_transport_firmware_target(const char *sha256);
+#endif
 #endif /* CONFIG_PIGEON_FOTA */
 
 /*

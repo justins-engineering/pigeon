@@ -39,6 +39,10 @@
 #include "pigeon_cobs.h"
 #endif
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+#include "pigeon_nidd_fota.h"
+#endif
+
 LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 #define PIGEON_NIDD_SCHEME "nidd://"
@@ -74,6 +78,7 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 #define PIGEON_NIDD_STORED 0
 #define PIGEON_NIDD_PAUSED 1
 #define PIGEON_NIDD_UNCLAIMED 2
+#define PIGEON_NIDD_FOTA_NONE 3
 
 #define PIGEON_NIDD_PAUSE_MAX_SEC 86400
 #define PIGEON_NIDD_HELLO_HOLD_MS (3600 * MSEC_PER_SEC)
@@ -109,6 +114,15 @@ BUILD_ASSERT(
     1 + PIGEON_NIDD_SEQUENCE_MAX + 1 + PIGEON_COBS_MAX(PIGEON_NIDD_LOG_RECORDS_MAX) <=
         PIGEON_NIDD_UPLINK_MAX,
     "A LOG frame of PIGEON_NIDD_LOG_RECORDS_MAX record bytes must fit one 1273-byte NIDD frame"
+);
+#endif
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+BUILD_ASSERT(
+    CONFIG_PIGEON_FOTA_CHUNK_SIZE ==
+        CONFIG_PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST * PIGEON_NIDD_FOTA_CHUNK_BYTES,
+    "Leave CONFIG_PIGEON_FOTA_CHUNK_SIZE at its default: a NIDD fetch fills whole 1280-byte "
+    "FOTA_CHUNK frames, CONFIG_PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST of them"
 );
 #endif
 
@@ -158,6 +172,18 @@ static K_SEM_DEFINE(pigeon_nidd_pdn_sem, 0, 1);
 
 static void pigeon_nidd_release(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(pigeon_nidd_release_work, pigeon_nidd_release);
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+/* The image pigeon_transport_download_firmware() asks for, and its one outstanding request,
+ * filled by the receive thread. Both guarded by pigeon_nidd_lock. */
+static char pigeon_nidd_fota_sha[PIGEON_NIDD_FOTA_SHA16];
+static struct pigeon_nidd_fota_pull pigeon_nidd_fota;
+static bool pigeon_nidd_fota_active;
+/* Chunks that arrived late, twice or for another request, since boot. */
+static uint32_t pigeon_nidd_fota_dropped;
+/* A chunk was accepted or FOTA_NONE arrived. */
+static K_SEM_DEFINE(pigeon_nidd_fota_sem, 0, 1);
+#endif
 
 static uint8_t pigeon_nidd_tx[PIGEON_NIDD_UPLINK_MAX];
 /* The receive thread's alone. */
@@ -581,6 +607,13 @@ static int pigeon_nidd_transmit_locked(size_t len, const char *what) {
     return err == -EAGAIN ? -ETIMEDOUT : err;
   }
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  /* Hundreds a transfer, into the log ring the LOG frames ship. */
+  if (pigeon_nidd_tx[0] == PIGEON_NIDD_FOTA_REQ) {
+    LOG_DBG("NIDD: sent %s, %u bytes", what, (unsigned int)len);
+    return 0;
+  }
+#endif
   LOG_INF("NIDD: sent %s, %u bytes", what, (unsigned int)len);
 
   return 0;
@@ -601,16 +634,17 @@ static int pigeon_nidd_hello_locked(void) {
   return err;
 }
 
-/* Refuses a billable frame without a radio access while it cannot go; otherwise first sends any
- * HELLO still due, since the platform stores nothing from an unclaimed pigeon. */
-static int pigeon_nidd_gate_locked(void) {
+/* Refuses a frame without a radio access while it cannot go; otherwise first sends any HELLO
+ * still due, since the platform answers nothing but UNCLAIMED from an unclaimed pigeon. A paused
+ * account holds only billable frames: firmware still reaches it. */
+static int pigeon_nidd_gate_locked(bool billable) {
   if (!pigeon_nidd.running || pigeon_nidd.stop_requested) {
     return -ENOTCONN;
   }
   if (pigeon_nidd.unclaimed) {
     return -EACCES;
   }
-  if (k_uptime_get() < pigeon_nidd.paused_until_ms) {
+  if (billable && k_uptime_get() < pigeon_nidd.paused_until_ms) {
     return -EAGAIN;
   }
   /* A HELLO with no reply counts as failed: it may never have claimed the pigeon, and a
@@ -821,12 +855,45 @@ static void pigeon_nidd_on_status(uint32_t code, uint32_t arg, struct pigeon_nid
         return;
       }
       break;
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+    case PIGEON_NIDD_FOTA_NONE:
+      if (pigeon_nidd_fota_active) {
+        LOG_INF("NIDD: STATUS FOTA_NONE: the platform holds no such firmware target");
+        pigeon_nidd_fota.none = true;
+        k_sem_give(&pigeon_nidd_fota_sem);
+        return;
+      }
+      break;
+#endif
     default:
       break;
   }
 
   LOG_INF("NIDD: ignored STATUS %u %u", code, arg);
 }
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+/* Decodes a FOTA_CHUNK into the outstanding request if it is one that request still misses;
+ * anything else is a resend's second answer or a reply that came too late. Lock held. */
+static void pigeon_nidd_on_chunk(const uint8_t *body, size_t len) {
+  struct pigeon_nidd_fota_chunk c;
+  enum pigeon_nidd_fota_verdict v = PIGEON_NIDD_FOTA_NOT_OUTSTANDING;
+
+  if (pigeon_nidd_fota_parse(body, len, &c)) {
+    LOG_WRN("NIDD: dropped FOTA_CHUNK: malformed header");
+    return;
+  }
+  if (pigeon_nidd_fota_active) {
+    v = pigeon_nidd_fota_accept(&pigeon_nidd_fota, &c, k_uptime_get());
+  }
+  if (v == PIGEON_NIDD_FOTA_ACCEPTED) {
+    k_sem_give(&pigeon_nidd_fota_sem);
+    return;
+  }
+  pigeon_nidd_fota_dropped++;
+  LOG_DBG("NIDD: dropped FOTA_CHUNK at %u: %d (not outstanding)", c.offset, (int)v);
+}
+#endif
 
 /* After every verified frame: release the radio once nothing more is owed, unless the
  * application is about to report on this same connection. Any downlink restarts the quiet time
@@ -836,6 +903,11 @@ static void pigeon_nidd_plan_release_locked(const struct pigeon_nidd_outcome *ou
   bool owed =
       (pigeon_nidd.hello_owed && now - pigeon_nidd.hello_sent_ms < PIGEON_NIDD_REPLY_WAIT_MS) ||
       (pigeon_nidd.report_pending && now - pigeon_nidd.report_sent_ms < PIGEON_NIDD_REPLY_WAIT_MS);
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  /* A firmware pull releases the radio itself once it ends. */
+  owed = owed || pigeon_nidd_fota_active;
+#endif
   bool report_expected = out->updated && pigeon_nidd.target_version > pigeon_nidd.current_version;
 
   if (report_expected) {
@@ -894,6 +966,10 @@ static void pigeon_nidd_handle(const uint8_t *frame, size_t len) {
     pigeon_nidd_on_shadow(first, second, &frame[1 + header], body_len - header, &out);
   } else if (frame[0] == PIGEON_NIDD_STATUS) {
     pigeon_nidd_on_status(first, second, &out);
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  } else if (frame[0] == PIGEON_NIDD_FOTA_CHUNK) {
+    pigeon_nidd_on_chunk(&frame[1], body_len);
+#endif
   } else {
     LOG_INF("NIDD: ignored platform frame type 0x%02x", frame[0]);
   }
@@ -924,7 +1000,7 @@ static void pigeon_nidd_handle(const uint8_t *frame, size_t len) {
   int err = 0;
 
   if (out.rereport) {
-    err = pigeon_nidd_gate_locked();
+    err = pigeon_nidd_gate_locked(true);
     if (!err) {
       err = pigeon_nidd_send_report_locked();
     }
@@ -1200,7 +1276,7 @@ int pigeon_shadow_report(int32_t current_version, const char *current_config) {
     return -EBUSY;
   }
 
-  err = pigeon_nidd_gate_locked();
+  err = pigeon_nidd_gate_locked(true);
   if (!err) {
     /* The config may be the current_config pigeon_shadow_get() handed out, this very buffer. */
     memmove(pigeon_nidd_current, current_config, config_len + 1);
@@ -1296,7 +1372,7 @@ int pigeon_transport_report_telemetry(
     return -EBUSY;
   }
 
-  err = pigeon_nidd_gate_locked();
+  err = pigeon_nidd_gate_locked(true);
   if (err == -EAGAIN && res) {
     res->retry_after_sec =
         (uint32_t)DIV_ROUND_UP(pigeon_nidd.paused_until_ms - k_uptime_get(), (int64_t)MSEC_PER_SEC);
@@ -1317,3 +1393,98 @@ int pigeon_transport_report_telemetry(
 
   return err;
 }
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+int pigeon_transport_firmware_target(const char *sha256) {
+  /* A FOTA_REQ names the image by these characters, and the platform by its lowercase hex. */
+  for (size_t i = 0; i < PIGEON_FOTA_SHA256_HEX_LEN; i++) {
+    if (!((sha256[i] >= '0' && sha256[i] <= '9') || (sha256[i] >= 'a' && sha256[i] <= 'f'))) {
+      LOG_ERR("FOTA: firmware target sha256 is not 64 lowercase hex characters");
+      return -EINVAL;
+    }
+  }
+
+  k_mutex_lock(&pigeon_nidd_lock, K_FOREVER);
+  memcpy(pigeon_nidd_fota_sha, sha256, sizeof(pigeon_nidd_fota_sha));
+  k_mutex_unlock(&pigeon_nidd_lock);
+
+  return 0;
+}
+
+/* One slice of the image, asked for in FOTA_REQ frames until every chunk of it has arrived; see
+ * pigeon_nidd_fota.h for the rule and pigeon_internal.h for the answers. */
+int pigeon_transport_download_firmware(
+    size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
+    struct pigeon_http_result *res
+) {
+  enum pigeon_nidd_fota_step step = PIGEON_NIDD_FOTA_TIMEOUT;
+  int64_t until = 0;
+  int err = 0;
+
+  if (res) {
+    *res = (struct pigeon_http_result){0};
+  }
+  *out_len = 0;
+  *out_total = 0;
+
+  if (buf_len == 0 || buf_len > CONFIG_PIGEON_FOTA_CHUNK_SIZE) {
+    return -EINVAL;
+  }
+  /* The chunks arrive on that thread. */
+  if (k_current_get() == &pigeon_nidd_thread_data) {
+    return -EDEADLK;
+  }
+
+  if (k_mutex_lock(&pigeon_nidd_lock, PIGEON_NIDD_LOCK_WAIT)) {
+    return -EBUSY;
+  }
+  pigeon_nidd_fota_begin(
+      &pigeon_nidd_fota, pigeon_nidd_fota_sha, (uint32_t)offset, buf, (uint32_t)buf_len,
+      CONFIG_PIGEON_NIDD_FOTA_RESEND_MS, CONFIG_PIGEON_NIDD_FOTA_SENDS
+  );
+  pigeon_nidd_fota_active = true;
+  k_sem_reset(&pigeon_nidd_fota_sem);
+  k_mutex_unlock(&pigeon_nidd_lock);
+
+  do {
+    if (k_mutex_lock(&pigeon_nidd_lock, PIGEON_NIDD_LOCK_WAIT)) {
+      err = -EBUSY;
+      break;
+    }
+    step = pigeon_nidd_fota_next(&pigeon_nidd_fota, k_uptime_get(), &until);
+    if (step == PIGEON_NIDD_FOTA_SEND) {
+      err = pigeon_nidd_gate_locked(false);
+      if (!err) {
+        err = pigeon_nidd_transmit_locked(
+            pigeon_nidd_fota_request(&pigeon_nidd_fota, pigeon_nidd_tx), "FOTA_REQ"
+        );
+      }
+    }
+    k_mutex_unlock(&pigeon_nidd_lock);
+
+    if (step == PIGEON_NIDD_FOTA_WAIT) {
+      (void)k_sem_take(&pigeon_nidd_fota_sem, K_MSEC(MAX(until - k_uptime_get(), 0)));
+    }
+  } while (!err && (step == PIGEON_NIDD_FOTA_SEND || step == PIGEON_NIDD_FOTA_WAIT));
+
+  /* Unbounded, so a late chunk can never be decoded into buf once it is the caller's again. */
+  k_mutex_lock(&pigeon_nidd_lock, K_FOREVER);
+  pigeon_nidd_fota_active = false;
+  if (!err && step == PIGEON_NIDD_FOTA_DONE) {
+    *out_len = buf_len;
+    *out_total = pigeon_nidd_fota.total;
+  } else if (!err) {
+    err = step == PIGEON_NIDD_FOTA_NONE ? -ENOENT : -ETIMEDOUT;
+  }
+  if (pigeon_nidd_fota_release_due(&pigeon_nidd_fota)) {
+    LOG_INF(
+        "NIDD: firmware pull at %u ended: %d, %u late or repeated chunks dropped since boot",
+        (unsigned int)offset, err, pigeon_nidd_fota_dropped
+    );
+    (void)k_work_reschedule(&pigeon_nidd_release_work, K_MSEC(CONFIG_PIGEON_NIDD_RAI_IDLE_MS));
+  }
+  k_mutex_unlock(&pigeon_nidd_lock);
+
+  return err;
+}
+#endif
