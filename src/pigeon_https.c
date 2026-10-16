@@ -200,7 +200,12 @@ static int pigeon_https_connect(void) {
   int err = zsock_getaddrinfo(pigeon_https_host, "443", &hints, &addr_list);
 
   if (err) {
-    LOG_ERR("Failed to resolve %s: %d", pigeon_https_host, err);
+    /* DNS_EAI_SYSTEM carries its cause in errno, which the code alone does not name. */
+    if (err == DNS_EAI_SYSTEM) {
+      LOG_ERR("Failed to resolve %s: %d, errno %d", pigeon_https_host, err, errno);
+    } else {
+      LOG_ERR("Failed to resolve %s: %d", pigeon_https_host, err);
+    }
     return -EHOSTUNREACH;
   }
 
