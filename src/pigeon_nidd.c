@@ -35,6 +35,10 @@
 #include "pigeon_telemetry_batch.h"
 #endif
 
+#if defined(CONFIG_PIGEON_LOG_UPLOAD)
+#include "pigeon_cobs.h"
+#endif
+
 LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 #define PIGEON_NIDD_SCHEME "nidd://"
@@ -52,15 +56,20 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 #define PIGEON_NIDD_KEY_CHARS (2 * PIGEON_NIDD_KEY_BYTES)
 /* A header number is a u32 written in decimal. */
 #define PIGEON_NIDD_HEADER_DIGITS 10
-/* A TELEMETRY frame opens with its send sequence and a newline. */
+/* A TELEMETRY or LOG frame opens with its send sequence and a newline. */
 #define PIGEON_NIDD_SEQUENCE_MAX (PIGEON_NIDD_HEADER_DIGITS + 1)
 
 #define PIGEON_NIDD_TELEMETRY 0x01
 #define PIGEON_NIDD_SHADOW_REPORT 0x02
+#define PIGEON_NIDD_LOG 0x03
 #define PIGEON_NIDD_HELLO 0x04
 #define PIGEON_NIDD_FROM_PLATFORM 0x80
 #define PIGEON_NIDD_SHADOW 0x81
 #define PIGEON_NIDD_STATUS 0x82
+
+/* A LOG body's first byte names its encoding. */
+#define PIGEON_NIDD_LOG_COBS 'c'
+#define PIGEON_NIDD_LOG_RAW 'r'
 
 #define PIGEON_NIDD_STORED 0
 #define PIGEON_NIDD_PAUSED 1
@@ -92,6 +101,14 @@ BUILD_ASSERT(
     PIGEON_NIDD_SEQUENCE_MAX + PIGEON_TELEMETRY_BATCH_BODY_MAX <= PIGEON_NIDD_UPLINK_MAX,
     "Lower CONFIG_PIGEON_TELEMETRY_BATCH_BUF_SIZE or CONFIG_PIGEON_TELEMETRY_BATCH_DEPTH: a "
     "telemetry batch must fit one 1273-byte NIDD frame"
+);
+#endif
+
+#if defined(CONFIG_PIGEON_LOG_UPLOAD)
+BUILD_ASSERT(
+    1 + PIGEON_NIDD_SEQUENCE_MAX + 1 + PIGEON_COBS_MAX(PIGEON_NIDD_LOG_RECORDS_MAX) <=
+        PIGEON_NIDD_UPLINK_MAX,
+    "A LOG frame of PIGEON_NIDD_LOG_RECORDS_MAX record bytes must fit one 1273-byte NIDD frame"
 );
 #endif
 
@@ -189,8 +206,8 @@ static struct {
   int64_t hello_sent_ms;
   int64_t paused_until_ms;
   bool unclaimed; /* UNCLAIMED 1 seen; only a reboot clears it */
-  /* The next TELEMETRY frame's send sequence. */
-  uint32_t telemetry_seq;
+  /* The next TELEMETRY or LOG frame's send sequence, one counter for both. */
+  uint32_t send_seq;
 } pigeon_nidd = {
     .fd = -1,
     .report_version = -1,
@@ -406,10 +423,10 @@ int pigeon_nidd_configure(void) {
     LOG_INF("NIDD: eDRX %s", IS_ENABLED(CONFIG_LTE_EDRX_REQ) ? "requested" : "off");
   }
 
-  /* The carrier can deliver one frame twice, and the platform stores a TELEMETRY frame only the
-   * first time it sees it. The sequence keeps two sends of the same readings apart, and a random
-   * start keeps one boot's frames from repeating another's. */
-  pigeon_nidd.telemetry_seq = sys_rand32_get();
+  /* The carrier can deliver one frame twice, and the platform stores a TELEMETRY or LOG frame
+   * only the first time it sees it. The sequence keeps two sends of the same readings or records
+   * apart, and a random start keeps one boot's frames from repeating another's. */
+  pigeon_nidd.send_seq = sys_rand32_get();
   pigeon_nidd.configured = true;
   LOG_INF(
       "NIDD: Non-IP on CID %u, APN %s", (unsigned int)atomic_get(&pigeon_nidd_cid), pigeon_nidd_apn
@@ -1211,6 +1228,55 @@ int pigeon_shadow_report(int32_t current_version, const char *current_config) {
   return err;
 }
 
+/* Starts a TELEMETRY or LOG frame in pigeon_nidd_tx: the type byte, then the next send sequence
+ * and a newline. Returns the bytes written. */
+static size_t pigeon_nidd_sequenced_locked(uint8_t type) {
+  pigeon_nidd_tx[0] = type;
+
+  return 1 + (size_t)snprintk(
+                 (char *)&pigeon_nidd_tx[1], PIGEON_NIDD_SEQUENCE_MAX + 1, "%u\n",
+                 (unsigned int)pigeon_nidd.send_seq++
+             );
+}
+
+#if defined(CONFIG_PIGEON_LOG_UPLOAD)
+/* Whole records taken from the log ring for one LOG frame. */
+static uint8_t pigeon_nidd_log_records[PIGEON_NIDD_LOG_RECORDS_MAX];
+
+/* Writes a LOG body at out: the encoding byte, then the records in that encoding. Returns its
+ * length. */
+static size_t pigeon_nidd_log_body(uint8_t *out, const uint8_t *records, size_t len) {
+#if defined(CONFIG_PIGEON_NIDD_LOG_RAW)
+  out[0] = PIGEON_NIDD_LOG_RAW;
+  memcpy(&out[1], records, len);
+  return 1 + len;
+#else
+  out[0] = PIGEON_NIDD_LOG_COBS;
+  return 1 + pigeon_cobs_encode(records, len, &out[1]);
+#endif
+}
+
+/* Sends buffered log records after a TELEMETRY frame that went, on the connection it opened, so
+ * they cost no radio access of their own. A failed send ends the run and loses its records, the
+ * best-effort rule every connector's log upload follows. */
+static void pigeon_nidd_send_logs_locked(void) {
+  for (int i = 0; i < CONFIG_PIGEON_NIDD_LOG_FRAMES_PER_WAKE; i++) {
+    size_t len = pigeon_log_take(pigeon_nidd_log_records, sizeof(pigeon_nidd_log_records));
+
+    if (len == 0) {
+      return;
+    }
+
+    size_t header = pigeon_nidd_sequenced_locked(PIGEON_NIDD_LOG);
+    size_t body = pigeon_nidd_log_body(&pigeon_nidd_tx[header], pigeon_nidd_log_records, len);
+
+    if (pigeon_nidd_transmit_locked(header + body, "LOG")) {
+      return;
+    }
+  }
+}
+#endif
+
 int pigeon_transport_report_telemetry(
     const char *body, size_t body_len, struct pigeon_http_result *res
 ) {
@@ -1236,15 +1302,16 @@ int pigeon_transport_report_telemetry(
         (uint32_t)DIV_ROUND_UP(pigeon_nidd.paused_until_ms - k_uptime_get(), (int64_t)MSEC_PER_SEC);
   }
   if (!err) {
-    int header = snprintk(
-        (char *)&pigeon_nidd_tx[1], PIGEON_NIDD_SEQUENCE_MAX + 1, "%u\n",
-        (unsigned int)pigeon_nidd.telemetry_seq++
-    );
+    size_t header = pigeon_nidd_sequenced_locked(PIGEON_NIDD_TELEMETRY);
 
-    pigeon_nidd_tx[0] = PIGEON_NIDD_TELEMETRY;
-    memcpy(&pigeon_nidd_tx[1 + header], body, body_len);
-    err = pigeon_nidd_transmit_locked(1 + (size_t)header + body_len, "TELEMETRY");
+    memcpy(&pigeon_nidd_tx[header], body, body_len);
+    err = pigeon_nidd_transmit_locked(header + body_len, "TELEMETRY");
   }
+#if defined(CONFIG_PIGEON_LOG_UPLOAD)
+  if (!err) {
+    pigeon_nidd_send_logs_locked();
+  }
+#endif
 
   k_mutex_unlock(&pigeon_nidd_lock);
 

@@ -607,6 +607,37 @@ config PIGEON_LOG_UPLOAD_BUF_SIZE
     than blocking the caller or growing without bound -- see
     pigeon_log_backend.c.
 
+config PIGEON_NIDD_LOG_FRAMES_PER_WAKE
+  int "LOG frames sent after each TELEMETRY frame"
+  default 1
+  range 1 4
+  depends on PIGEON_CONNECTOR_NIDD
+  help
+    Each frame carries at most 1255 bytes of whole records and rides
+    the connection the TELEMETRY frame opened, so it costs no radio
+    access of its own. Two drain the default 2048-byte ring.
+
+choice PIGEON_NIDD_LOG_ENCODING
+  prompt "LOG frame encoding"
+  default PIGEON_NIDD_LOG_COBS
+  depends on PIGEON_CONNECTOR_NIDD
+  help
+    Named by the frame's encoding byte, so the platform reads either.
+
+config PIGEON_NIDD_LOG_COBS
+  bool "COBS"
+  help
+    The records with every NUL byte stuffed out, the rule every NIDD
+    frame follows. Up to 5 bytes longer a frame.
+
+config PIGEON_NIDD_LOG_RAW
+  bool "Raw"
+  help
+    The records as they are, NULs included. Only for a carrier proven
+    to pass a NUL uplink unaltered, which Verizon's is not yet.
+
+endchoice
+
 config PIGEON_LOG_UPLOAD_BATCH_SIZE
   int "Pigeon log upload batch flush threshold (bytes)"
   default 512
