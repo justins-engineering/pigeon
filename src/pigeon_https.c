@@ -105,8 +105,10 @@ BUILD_ASSERT(
  * would leave a WS reconnect free to handshake underneath an HTTPS
  * request.
  *
- * Held for one connect/request/close only, never across a multi-chunk
- * download, so a FOTA transfer still interleaves with shadow polling. */
+ * Held for one request at a time, never across a multi-chunk download, so a
+ * FOTA transfer still interleaves with shadow polling. The image fetch keeps
+ * its connection open between chunks, outside the lock: an established
+ * socket is not a handshake, and only the lock's holder touches its fd. */
 
 /* How long the log-upload path waits for the lock before giving up on a
  * batch. Bounded rather than K_FOREVER because it runs on the system
@@ -184,7 +186,9 @@ static int pigeon_https_parse_endpoint(void) {
   return 0;
 }
 
-static int pigeon_https_connect(void) {
+/* session_cache asks the TLS stack to keep the session for a later connect to resume, which
+ * shortens the reconnects a kept image connection still needs. */
+static int pigeon_https_connect(bool session_cache) {
   /* AF_UNSPEC, not AF_INET: a hard-coded v4 hint fails the resolve outright
    * on an IPv6-only cellular PDN, which hands back only AAAA records for
    * this host -- every request -EHOSTUNREACH, no fallback. Below,
@@ -251,6 +255,16 @@ static int pigeon_https_connect(void) {
       zsock_close(sock);
       sock = -1;
       continue;
+    }
+
+    if (session_cache) {
+      int cache = TLS_SESSION_CACHE_ENABLED;
+
+      /* Resumption only saves time, and a peer may refuse it anyway, so a stack without it
+       * still connects. */
+      if (zsock_setsockopt(sock, SOL_TLS, TLS_SESSION_CACHE, &cache, sizeof(cache))) {
+        LOG_WRN("TLS session cache refused: %d", -errno);
+      }
     }
 
     err = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
@@ -342,7 +356,7 @@ static int pigeon_https_shadow_get_with(
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -439,7 +453,7 @@ static int pigeon_https_shadow_report_with(
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -541,7 +555,7 @@ static int pigeon_https_token_request(
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -736,7 +750,7 @@ static int pigeon_transport_report_telemetry_locked(
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -853,7 +867,7 @@ static int pigeon_transport_upload_logs_locked(const uint8_t *data, size_t len) 
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -985,6 +999,32 @@ static int pigeon_https_fota_response_cb(
   return 0;
 }
 
+/* The image fetch's connection, kept across chunks so that a download costs one lookup and one
+ * handshake rather than one of each per chunk, and the counts the done line reports. Touched only
+ * under the transport lock. */
+static int pigeon_https_fota_sock = -1;
+static uint32_t pigeon_https_fota_connects;
+static uint32_t pigeon_https_fota_chunks;
+
+static void pigeon_https_fota_close(void) {
+  if (pigeon_https_fota_sock >= 0) {
+    zsock_close(pigeon_https_fota_sock);
+    pigeon_https_fota_sock = -1;
+  }
+}
+
+/* A kept connection the server has since closed fails before any status line arrives: an
+ * empty answer, or a reset or broken pipe on the first send or read. A timeout is not one: it
+ * may be a stuck link, and redoing it would let one call wait out two timeouts. */
+static bool pigeon_https_fota_stale(int err, uint16_t status) {
+  if (status != 0) {
+    return false;
+  }
+
+  return err >= 0 || err == -ECONNRESET || err == -ECONNABORTED || err == -EPIPE ||
+         err == -ENOTCONN || err == -EBADF;
+}
+
 static int pigeon_transport_download_firmware_locked(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
     struct pigeon_http_result *res
@@ -993,12 +1033,6 @@ static int pigeon_transport_download_firmware_locked(
 
   if (err) {
     return err;
-  }
-
-  int sock = pigeon_https_connect();
-
-  if (sock < 0) {
-    return sock;
   }
 
   char url[PIGEON_HTTPS_PATH_MAX + sizeof("/firmware")];
@@ -1022,32 +1056,66 @@ static int pigeon_transport_download_firmware_locked(
 
   const char *headers[] = {auth_header, range_header, NULL};
 
-  struct pigeon_https_fota_ctx ctx = {.dst = buf, .dst_len = buf_len, .written = 0};
+  struct pigeon_https_fota_ctx ctx;
+  struct http_request req;
+  uint16_t status;
 
-  pigeon_https_retry_after.len = 0;
-  pigeon_https_retry_after.capturing = false;
+  /* At most twice: the second pass runs on a fresh connection, which is never stale. The redo
+   * spends none of the caller's chunk retries, since an idle close is normal on a kept
+   * connection and says nothing about the transfer. */
+  for (;;) {
+    bool reused = pigeon_https_fota_sock >= 0;
 
-  struct http_request req = {
-      .method = HTTP_GET,
-      .url = url,
-      .host = pigeon_https_host,
-      .protocol = "HTTP/1.1",
-      .header_fields = headers,
-      .response = pigeon_https_fota_response_cb,
-      .recv_buf = pigeon_https_fota_recv_buf,
-      .recv_buf_len = sizeof(pigeon_https_fota_recv_buf),
-      .http_cb = &pigeon_https_header_cb,
-  };
+    if (!reused) {
+      int sock = pigeon_https_connect(true);
 
-  /* Longer timeout than the control-plane requests above: this is a
-   * multi-KB binary body over a cellular link, not a small JSON reply. */
-  err = http_client_req(sock, &req, 30000, &ctx);
-  zsock_close(sock);
+      if (sock < 0) {
+        return sock;
+      }
+      pigeon_https_fota_sock = sock;
+      pigeon_https_fota_connects++;
+    }
+
+    ctx = (struct pigeon_https_fota_ctx){.dst = buf, .dst_len = buf_len, .written = 0};
+    pigeon_https_retry_after.len = 0;
+    pigeon_https_retry_after.capturing = false;
+
+    req = (struct http_request){
+        .method = HTTP_GET,
+        .url = url,
+        .host = pigeon_https_host,
+        .protocol = "HTTP/1.1",
+        .header_fields = headers,
+        .response = pigeon_https_fota_response_cb,
+        .recv_buf = pigeon_https_fota_recv_buf,
+        .recv_buf_len = sizeof(pigeon_https_fota_recv_buf),
+        .http_cb = &pigeon_https_header_cb,
+    };
+
+    /* Longer timeout than the control-plane requests above: this is a
+     * multi-KB binary body over a cellular link, not a small JSON reply. */
+    err = http_client_req(pigeon_https_fota_sock, &req, 30000, &ctx);
+    status = req.internal.response.http_status_code;
+
+    if (!reused || !pigeon_https_fota_stale(err, status)) {
+      break;
+    }
+
+    LOG_DBG("Firmware connection closed by the server (%d); reconnecting", err);
+    pigeon_https_fota_close();
+  }
+
+  /* Kept only after a whole 2xx answer the server means to follow with another and nothing
+   * read past it; any other ending can leave the stream mid-response or closing. */
+  if (err < 0 || (status != 206 && status != 200) ||
+      !http_should_keep_alive(&req.internal.parser) || req.data_len != 0) {
+    pigeon_https_fota_close();
+  }
 
   /* Recorded before the error check, not after: a request that fails late
    * may still have parsed a status line, and that status is the most
    * useful thing the caller can be told about the failure. */
-  res->status = req.internal.response.http_status_code;
+  res->status = status;
   res->retry_after_sec = pigeon_http_parse_retry_after(
       pigeon_https_retry_after.value, pigeon_https_retry_after.len,
       CONFIG_PIGEON_FOTA_RETRY_AFTER_MAX_SEC
@@ -1057,8 +1125,6 @@ static int pigeon_transport_download_firmware_locked(
     LOG_ERR("Firmware chunk GET failed at offset %u: %d", (unsigned)offset, err);
     return err;
   }
-
-  uint16_t status = res->status;
 
   /* Rate limiting is not a failure of this download, it is the server
    * pacing it, so it gets an errno the caller can tell apart from one --
@@ -1089,6 +1155,7 @@ static int pigeon_transport_download_firmware_locked(
     return -ENODATA;
   }
 
+  pigeon_https_fota_chunks++;
   *out_len = ctx.written;
   /* content_range.total, not cr_present, is what says whether a total came
    * back: cr_present is a transient parser flag, set when the Content-Range
@@ -1124,10 +1191,10 @@ int pigeon_transport_download_firmware(
     res = &scratch;
   }
 
-  /* Per chunk, not per download: this path writes only the caller's buffer
-   * and its own recv buffer, but it still needs the endpoint parse and the
-   * device's single TLS handshake. Releasing between chunks lets shadow
-   * polling and log uploads continue during a long transfer. */
+  /* Per chunk, not per download, though the connection outlives the hold: the lock serializes
+   * handshakes and this module's state, and an established socket is neither. A hold is one
+   * request on the kept connection, or one connect and one request after a close, so shadow
+   * polling and the app's own traffic still get the lock between chunks of a long transfer. */
   (void)pigeon_transport_lock(K_FOREVER);
 
   int err =
@@ -1136,6 +1203,27 @@ int pigeon_transport_download_firmware(
   pigeon_transport_unlock();
 
   return err;
+}
+
+void pigeon_transport_download_firmware_done(void) {
+  (void)pigeon_transport_lock(K_FOREVER);
+
+  pigeon_https_fota_close();
+
+  /* The one line that shows whether the connection held, at a log level a release build keeps
+   * when it did not. */
+  if (pigeon_https_fota_connects > 1) {
+    LOG_WRN(
+        "FOTA: %u TLS connects for %u chunks", (unsigned)pigeon_https_fota_connects,
+        (unsigned)pigeon_https_fota_chunks
+    );
+  } else if (pigeon_https_fota_connects == 1) {
+    LOG_INF("FOTA: 1 TLS connect for %u chunks", (unsigned)pigeon_https_fota_chunks);
+  }
+  pigeon_https_fota_connects = 0;
+  pigeon_https_fota_chunks = 0;
+
+  pigeon_transport_unlock();
 }
 
 #if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)

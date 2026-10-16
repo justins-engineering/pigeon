@@ -194,11 +194,21 @@ int pigeon_transport_upload_logs(const uint8_t *data, size_t len);
  * the server rate-limited this chunk (HTTP 429) and the transfer should be
  * paced, not abandoned; every other error keeps its previous meaning.
  * Called only from pigeon_fota_apply() (pigeon_fota.c).
+ *
+ * The connection stays open after a chunk for the next one, and is opened
+ * again, resuming at the requested offset, when the server has closed it.
  */
 int pigeon_transport_download_firmware(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
     struct pigeon_http_result *res
 );
+
+/*
+ * Ends a download: closes the connection pigeon_transport_download_firmware() keeps open across
+ * chunks and logs how many connects the chunks took. Called once after every download, however
+ * it ended, so no connection outlives one. Implemented in pigeon_https.c.
+ */
+void pigeon_transport_download_firmware_done(void);
 #endif /* CONFIG_PIGEON_FOTA */
 
 /*

@@ -744,6 +744,7 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
 
   int err = pigeon_fota_apply_run(info);
 
+  pigeon_transport_download_firmware_done();
   atomic_set(&pigeon_fota_downloading, 0);
 
   return err;

@@ -43,6 +43,10 @@ static struct {
 
 /* How many more chunks the host serves before it answers 503; negative for no limit. */
 static atomic_t serve_left;
+/* The chunk after which the host closes the connection, 0 for none, and whether its answer
+ * says so first. */
+static atomic_t close_after;
+static atomic_t close_announced;
 static atomic_t server_stop;
 static int listener = -1;
 
@@ -71,6 +75,7 @@ static void reset_seen(atomic_val_t limit) {
   wait_server_idle();
   atomic_set(&accepts, 0);
   atomic_set(&leaks, 0);
+  atomic_set(&close_after, 0);
   k_mutex_lock(&seen.lock, K_FOREVER);
   seen.requests = 0;
   seen.path[0] = '\0';
@@ -231,6 +236,7 @@ static bool serve(int sock) {
     seen.ends[seen.requests] = end;
   }
   seen.requests++;
+  bool closing = seen.requests == (int)atomic_get(&close_after);
   strcpy(seen.path, path);
   strcpy(seen.auth, auth);
   k_mutex_unlock(&seen.lock);
@@ -263,12 +269,13 @@ static bool serve(int sock) {
   int head_len = snprintf(
       head, sizeof(head),
       "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %ld-%ld/%d\r\n"
-      "Content-Length: %ld\r\n\r\n",
-      start, end, IMAGE_SIZE, end - start + 1
+      "Content-Length: %ld\r\n%s\r\n",
+      start, end, IMAGE_SIZE, end - start + 1,
+      closing && atomic_get(&close_announced) ? "Connection: close\r\n" : ""
   );
 
   return send_all(sock, head, (size_t)head_len) == 0 &&
-         send_all(sock, image + start, (size_t)(end - start + 1)) == 0;
+         send_all(sock, image + start, (size_t)(end - start + 1)) == 0 && !closing;
 }
 
 static void server_run(void *p1, void *p2, void *p3) {
@@ -421,6 +428,83 @@ ZTEST(coap_fota, test_image_comes_over_https_with_the_token) {
   zassert_str_equal(seen.auth, "Bearer " CONFIG_PIGEON_TOKEN);
   k_mutex_unlock(&seen.lock);
   assert_slot_holds_image();
+}
+
+/* Every chunk of a download rides one connection, each asking for its own range. */
+ZTEST(coap_fota, test_image_comes_over_one_connection) {
+  struct pigeon_fota_info info = target("1.4.0");
+
+  reset_seen(-1);
+  zassert_ok(pigeon_fota_apply(&info));
+  zassert_equal(atomic_get(&accepts), 1, "%ld connections", (long)atomic_get(&accepts));
+
+  k_mutex_lock(&seen.lock, K_FOREVER);
+  zassert_equal(seen.requests, 4);
+  for (int i = 0; i < 4; i++) {
+    zassert_equal(seen.starts[i], (long)i * CHUNK, "chunk %d from %ld", i, seen.starts[i]);
+    zassert_equal(
+        seen.ends[i], (long)MIN((i + 1) * CHUNK, IMAGE_SIZE) - 1, "chunk %d to %ld", i,
+        seen.ends[i]
+    );
+  }
+  zassert_str_equal(seen.path, "/device/pigeons/test/firmware");
+  zassert_str_equal(seen.auth, "Bearer " CONFIG_PIGEON_TOKEN);
+  k_mutex_unlock(&seen.lock);
+  assert_slot_holds_image();
+}
+
+/* A server that closes the connection mid-download costs a reconnect at the next offset and
+ * none of the chunk retries, which prj.conf sets to zero. */
+static void assert_close_resumes(const char *version, bool announced) {
+  struct pigeon_fota_info info = target(version);
+
+  reset_seen(-1);
+  atomic_set(&close_announced, announced);
+  atomic_set(&close_after, 2);
+  zassert_ok(pigeon_fota_apply(&info));
+  zassert_equal(atomic_get(&accepts), 2, "%ld connections", (long)atomic_get(&accepts));
+
+  k_mutex_lock(&seen.lock, K_FOREVER);
+  zassert_equal(seen.requests, 4, "%d chunk requests", seen.requests);
+  for (int i = 0; i < 4; i++) {
+    zassert_equal(seen.starts[i], (long)i * CHUNK, "chunk %d from %ld", i, seen.starts[i]);
+  }
+  k_mutex_unlock(&seen.lock);
+  assert_slot_holds_image();
+}
+
+ZTEST(coap_fota, test_announced_close_reconnects_and_resumes) {
+  assert_close_resumes("1.5.0", true);
+}
+
+ZTEST(coap_fota, test_silent_close_reconnects_and_resumes) {
+  assert_close_resumes("1.5.1", false);
+}
+
+/* No connection outlives a download, whether it succeeded, was refused, or failed after a chunk
+ * that left the connection open. A leaked one would sit idle until the host's timeout. */
+ZTEST(coap_fota, test_socket_closed_after_apply) {
+  struct pigeon_fota_info info = target("1.6.0");
+
+  reset_seen(-1);
+  zassert_ok(pigeon_fota_apply(&info));
+  wait_server_idle();
+  zassert_equal(atomic_get(&leaks), 0, "left open after a success");
+
+  info = target("1.6.1");
+  reset_seen(1);
+  zassert_true(pigeon_fota_apply(&info) < 0);
+  wait_server_idle();
+  zassert_equal(atomic_get(&leaks), 0, "left open after a refused chunk");
+
+  /* The host's total contradicts the shadow's size after the first chunk lands. */
+  info = target("1.6.2");
+  info.size = IMAGE_SIZE + 1;
+  reset_seen(-1);
+  zassert_equal(pigeon_fota_apply(&info), -EBADMSG);
+  wait_server_idle();
+  zassert_equal(atomic_get(&leaks), 0, "left open after a failure on a kept connection");
+  zassert_equal(atomic_get(&accepts), 1);
 }
 
 /* A transfer cut off mid-image continues from what reached flash, not from byte 0. */
