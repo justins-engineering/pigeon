@@ -13,5 +13,15 @@ project(pigeon_nidd_fota_test)
 target_sources(app PRIVATE
   src/main.c
   ${CMAKE_CURRENT_SOURCE_DIR}/../../src/pigeon_cobs.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../src/pigeon_nidd_fota.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../src/pigeon_fota_resume.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../src/pigeon_fota_attempts.c
 )
 target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+
+# As tests/fota_attempts: the gate itself, with the budget a NIDD build ships, reaches the app
+# target alone, since CONFIG_PIGEON_FOTA cannot be enabled on native_sim.
+target_compile_definitions(app PRIVATE
+  CONFIG_PIGEON_FOTA_ATTEMPT_BUDGET=1
+  CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION=3
+)
