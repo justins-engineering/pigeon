@@ -812,7 +812,11 @@ config PIGEON_FOTA_WINDOW_SEC
     of the carrier's four radio accesses an hour is Verizon's to answer.
     Set 0 for one session per update. A call that ends here having moved
     nothing is charged to the attempt budget, so a transfer stuck at one
-    offset still stops.
+    offset still stops. Those charges add up over the whole update, not
+    only in a row: the first call takes one, so at the default
+    CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION two calls that move nothing
+    anywhere in an update of many wakes spend it, until a new shadow
+    target_version reopens it.
 
 config PIGEON_FOTA_HTTPS_ENDPOINT
   string "HTTPS device base the firmware image is fetched from"
