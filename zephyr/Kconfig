@@ -793,6 +793,23 @@ config PIGEON_NIDD_FOTA_SENDS
 
 endif # PIGEON_FOTA_TRANSPORT_NIDD
 
+config PIGEON_FOTA_WINDOW_SEC
+  int "Longest pigeon_fota_apply() asks for image bytes in one call (seconds)"
+  default 60 if PIGEON_FOTA_TRANSPORT_NIDD
+  default 0
+  range 0 3600
+  help
+    0 fetches the whole image in one call. A positive value ends
+    pigeon_fota_apply() with -ETIME once this long has passed since its
+    first request, plus at most the wait of the request then under way,
+    with the progress kept for the next call to resume. NIDD defaults to
+    60, so an update spreads over many wakes and no wake holds the radio
+    for long: whether a connection lasting a whole update counts as one
+    of the carrier's four radio accesses an hour is Verizon's to answer.
+    Set 0 for one session per update. A call that ends here having moved
+    nothing is charged to the attempt budget, so a transfer stuck at one
+    offset still stops.
+
 config PIGEON_FOTA_HTTPS_ENDPOINT
   string "HTTPS device base the firmware image is fetched from"
   depends on PIGEON_CONNECTOR_MQTT || PIGEON_FOTA_TRANSPORT_HTTPS

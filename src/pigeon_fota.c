@@ -453,6 +453,11 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
   }
 #endif
 
+#if CONFIG_PIGEON_FOTA_WINDOW_SEC > 0
+  /* Taken after the re-hash, which needs no radio, so the window is all requests. */
+  int64_t window_end = k_uptime_get() + (int64_t)CONFIG_PIGEON_FOTA_WINDOW_SEC * MSEC_PER_SEC;
+#endif
+
   size_t offset = resume_from;
   bool failed = false;
   /* Both counters are CONSECUTIVE-at-one-offset, cleared by every chunk
@@ -463,6 +468,18 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
   uint32_t paced_waits = 0;
 
   while (offset < total_size) {
+#if CONFIG_PIGEON_FOTA_WINDOW_SEC > 0
+    if (k_uptime_get() >= window_end) {
+      LOG_INF(
+          "FOTA: update window over at %zu/%zu bytes; the next call resumes here", offset,
+          total_size
+      );
+      err = -ETIME;
+      failed = true;
+      break;
+    }
+#endif
+
     size_t want = MIN(sizeof(pigeon_fota_chunk_buf), total_size - offset);
     size_t got = 0;
     size_t server_total = 0;
@@ -477,6 +494,17 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
     if (!err && got == 0) {
       err = -ENODATA;
     }
+
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+    /* FOTA_NONE: the platform no longer offers this image, so asking again cannot help. */
+    if (err == -ENOENT) {
+      LOG_WRN(
+          "FOTA: the platform holds no firmware %s; stopping at offset %zu", info->version, offset
+      );
+      failed = true;
+      break;
+    }
+#endif
 
     if (err == -EAGAIN) {
       /* The server is pacing us, not failing us. Waiting is the correct
@@ -577,7 +605,16 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
     offset += got;
     transient_retries = 0;
     paced_waits = 0;
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+    /* A line a tenth: an image is hundreds of chunks here, into the log ring LOG frames ship. */
+    if (offset * 10 / total_size != (offset - got) * 10 / total_size) {
+      LOG_INF("FOTA: downloaded %zu/%zu bytes", offset, total_size);
+    } else {
+      LOG_DBG("FOTA: downloaded %zu/%zu bytes", offset, total_size);
+    }
+#else
     LOG_INF("FOTA: downloaded %zu/%zu bytes", offset, total_size);
+#endif
 
 #if defined(CONFIG_PIGEON_FOTA_RESUME)
     /* Persist after every chunk, flushed offset only (the NCS backend
