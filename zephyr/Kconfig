@@ -833,7 +833,10 @@ config PIGEON_COAP_HTTPS_SHADOW
     state, timer or mode for it, and telemetry and logs stay on CoAP. The
     two calls borrow the image fetch's parser buffer and the CoAP shadow
     GET's reassembly buffer and decode target, all used only under the
-    transport lock, so they add no static RAM.
+    transport lock, so they add no static RAM. Each call closes a firmware
+    download's kept connection, keeping the secure sockets below the
+    nRF91 modem's ceiling, so an app that falls back on every poll during
+    a download makes it reconnect once per poll.
 
 config PIGEON_FOTA_NCS
   bool "Use the nRF Connect SDK dfu_target backend instead of upstream flash_img"

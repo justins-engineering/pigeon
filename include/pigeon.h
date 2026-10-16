@@ -449,8 +449,10 @@ int pigeon_shadow_report(int32_t current_version, const char *current_config);
  * document and decode, with the configs in the same static buffer, valid until
  * the next shadow GET on either path, failed or not. Waits for the transport
  * lock as pigeon_shadow_get() does. When to call this instead is the
- * application's decision; the library keeps no state for it. Only declared
- * with CONFIG_PIGEON_COAP_HTTPS_SHADOW.
+ * application's decision; the library keeps no state for it. Closes a firmware
+ * download's kept connection first, so a download running on another thread
+ * reconnects at its next chunk, and that reconnect counts in its connect line.
+ * Only declared with CONFIG_PIGEON_COAP_HTTPS_SHADOW.
  *
  * @param out Filled with the fetched shadow on success.
  * @return 0 on success; -EACCES on a 401 (the platform refused the token) or
@@ -468,7 +470,8 @@ int pigeon_https_shadow_get(struct pigeon_shadow_doc *out);
  *
  * Issues POST <CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT>/shadow with the bearer
  * CONFIG_PIGEON_TOKEN and the body pigeon_shadow_report() sends. The ack for a
- * shadow read by pigeon_https_shadow_get(). Only declared with
+ * shadow read by pigeon_https_shadow_get(). Closes a download's kept
+ * connection as pigeon_https_shadow_get() does. Only declared with
  * CONFIG_PIGEON_COAP_HTTPS_SHADOW.
  *
  * @param current_version The target_version that was just applied.
