@@ -1,6 +1,7 @@
 /*
- * Unit tests for the COBS encoder of a NIDD LOG frame (src/pigeon_cobs.c). The golden vectors
- * are the table dovecote's cobs_decode test uses, so the two repositories agree byte for byte.
+ * Unit tests for the two pure halves of a NIDD LOG frame: the COBS encoder (src/pigeon_cobs.c)
+ * and the whole-record ring (src/pigeon_log_records.c). The golden vectors are the table
+ * dovecote's cobs_decode test uses, so the two repositories agree byte for byte.
  *
  * Build (from the pigeon-examples west workspace; under the NCS one, sysbuild puts the executable
  * in build_nidd_log/nidd_log/zephyr):
@@ -9,9 +10,11 @@
  */
 #include <errno.h>
 #include <string.h>
+#include <zephyr/sys/ring_buffer.h>
 #include <zephyr/ztest.h>
 
 #include "pigeon_cobs.h"
+#include "pigeon_log_records.h"
 
 /* The most record bytes one LOG frame carries, restated from pigeon_internal.h. */
 #define LOG_RECORDS_MAX 1255
@@ -166,4 +169,87 @@ ZTEST(nidd_log, test_cobs_worst_case_fills_a_log_frame) {
   zassert_equal(pigeon_cobs_encode(in, 1256, out), 1261);
   zassert_equal(pigeon_cobs_encode(in, 0, out), 1);
   zassert_equal(out[0], 0x01);
+}
+
+RING_BUF_DECLARE(rb, 64);
+
+static void put_record(uint8_t tag, size_t len) {
+  uint8_t rec[64];
+
+  memset(rec, tag, len);
+  zassert_ok(pigeon_log_records_put(&rb, rec, len));
+}
+
+ZTEST(nidd_log, test_take_returns_whole_records_only) {
+  uint8_t got[64];
+
+  ring_buf_reset(&rb);
+  put_record(0xa1, 10);
+  put_record(0xb2, 20);
+
+  /* Room for the first and part of the second: only the first comes out. */
+  zassert_equal(pigeon_log_records_take(&rb, got, 25), 10);
+  for (size_t i = 0; i < 10; i++) {
+    zassert_equal(got[i], 0xa1);
+  }
+  /* Room smaller than the next record takes nothing and leaves it. */
+  zassert_equal(pigeon_log_records_take(&rb, got, 19), 0);
+  zassert_equal(pigeon_log_records_take(&rb, got, 20), 20);
+  zassert_equal(got[19], 0xb2);
+  zassert_true(ring_buf_is_empty(&rb));
+}
+
+ZTEST(nidd_log, test_take_keeps_order) {
+  uint8_t got[64];
+
+  ring_buf_reset(&rb);
+  put_record(0x01, 3);
+  put_record(0x02, 4);
+  put_record(0x03, 5);
+
+  zassert_equal(pigeon_log_records_take(&rb, got, sizeof(got)), 12);
+  zassert_mem_equal(got, ((uint8_t[]){1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3}), 12);
+
+  /* Wrapped past the ring's end, records still come out whole and in order. */
+  for (int round = 0; round < 20; round++) {
+    put_record((uint8_t)(0x40 + round), 13);
+    put_record((uint8_t)(0x80 + round), 7);
+    zassert_equal(pigeon_log_records_take(&rb, got, sizeof(got)), 20);
+    zassert_equal(got[0], 0x40 + round);
+    zassert_equal(got[12], 0x40 + round);
+    zassert_equal(got[13], 0x80 + round);
+    zassert_equal(got[19], 0x80 + round);
+  }
+}
+
+ZTEST(nidd_log, test_full_ring_drops_the_new_record_whole) {
+  uint8_t rec[64];
+  uint8_t got[64];
+
+  ring_buf_reset(&rb);
+  put_record(0x11, 40);
+  memset(rec, 0x22, sizeof(rec));
+
+  uint32_t space = ring_buf_space_get(&rb);
+
+  /* One byte more than the space left, counting its header, changes nothing. */
+  zassert_equal(pigeon_log_records_put(&rb, rec, space - PIGEON_LOG_RECORD_HEADER + 1), -ENOSPC);
+  zassert_equal(ring_buf_space_get(&rb), space);
+  zassert_ok(pigeon_log_records_put(&rb, rec, space - PIGEON_LOG_RECORD_HEADER));
+  zassert_equal(ring_buf_space_get(&rb), 0);
+  zassert_equal(pigeon_log_records_put(&rb, rec, 0), -EINVAL);
+
+  zassert_equal(
+      pigeon_log_records_take(&rb, got, sizeof(got)), 40 + space - PIGEON_LOG_RECORD_HEADER
+  );
+  zassert_equal(got[39], 0x11);
+  zassert_equal(got[40], 0x22);
+}
+
+ZTEST(nidd_log, test_take_from_empty_is_zero) {
+  uint8_t got[8];
+
+  ring_buf_reset(&rb);
+  zassert_equal(pigeon_log_records_take(&rb, got, sizeof(got)), 0);
+  zassert_equal(pigeon_log_records_take(&rb, got, 0), 0);
 }
