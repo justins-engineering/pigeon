@@ -167,6 +167,23 @@ int pigeon_transport_report_telemetry(
  */
 int pigeon_transport_upload_logs(const uint8_t *data, size_t len);
 
+#if defined(CONFIG_PIGEON_CONNECTOR_NIDD) && defined(CONFIG_PIGEON_LOG_UPLOAD)
+/*
+ * The most record bytes one NIDD LOG frame carries: the type byte, an 11-byte send sequence, the
+ * encoding byte and COBS's worst case of these (1255 + 4 + 1) make the modem's 1273. A record
+ * larger than this is dropped and counted.
+ */
+#define PIGEON_NIDD_LOG_RECORDS_MAX 1255
+
+/*
+ * Implemented by pigeon_log_backend.c on a NIDD build, which uploads nothing itself: moves whole
+ * dictionary records, oldest first, into out until the next would not fit in room, and logs what
+ * the full ring dropped since the last call. Returns the bytes written. Called only from
+ * pigeon_nidd.c, under its lock, so there is one consumer.
+ */
+size_t pigeon_log_take(uint8_t *out, size_t room);
+#endif
+
 #if defined(CONFIG_PIGEON_FOTA)
 /*
  * Implemented only by pigeon_https.c: CONFIG_PIGEON_FOTA depends on the

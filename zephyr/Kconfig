@@ -552,8 +552,10 @@ config PIGEON_SHADOW_CONFIG_MAX
 config PIGEON_LOG_UPLOAD
   bool "Remote log upload (Zephyr dictionary-based logging)"
   default n
-  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_COAP || PIGEON_CONNECTOR_MQTT
+  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_COAP || PIGEON_CONNECTOR_MQTT || \
+             PIGEON_CONNECTOR_NIDD
   select LOG_DICTIONARY_SUPPORT
+  select RING_BUFFER
   help
     Capture this device's log output via Zephyr's dictionary-based
     logging (CONFIG_LOG_DICTIONARY_SUPPORT -- the records carry only
@@ -575,6 +577,13 @@ config PIGEON_LOG_UPLOAD
     than one datagram's worth is sent as an RFC 7959 Block1
     sequence, so CONFIG_PIGEON_LOG_UPLOAD_BUF_SIZE is not capped by
     the CoAP frame size.
+
+    NIDD has no logs route: the ring keeps whole records, and up to
+    CONFIG_PIGEON_NIDD_LOG_FRAMES_PER_WAKE LOG frames of them follow
+    each TELEMETRY frame that sent, on that frame's connection. There
+    is no timer and no size trigger, since each would be a radio
+    access. A record over 1255 bytes is dropped and counted. It needs
+    CONFIG_LOG_MODE_DEFERRED, which the build checks.
 
     Requires a log mode that dispatches to backends, i.e. NOT
     CONFIG_LOG_MODE_MINIMAL (which never calls a backend at all, so
@@ -601,6 +610,7 @@ config PIGEON_LOG_UPLOAD_BUF_SIZE
 config PIGEON_LOG_UPLOAD_BATCH_SIZE
   int "Pigeon log upload batch flush threshold (bytes)"
   default 512
+  depends on !PIGEON_CONNECTOR_NIDD
   range 1 PIGEON_LOG_UPLOAD_BUF_SIZE
   help
     Once this many bytes have accumulated in the ring buffer, a
@@ -610,6 +620,7 @@ config PIGEON_LOG_UPLOAD_BATCH_SIZE
 config PIGEON_LOG_UPLOAD_MAX_INTERVAL_MS
   int "Pigeon log upload max flush interval (ms)"
   default 60000
+  depends on !PIGEON_CONNECTOR_NIDD
   help
     Upper bound on how long a partially-filled batch waits before
     being flushed anyway, so low log-volume devices still ship
