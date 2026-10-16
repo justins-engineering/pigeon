@@ -49,6 +49,8 @@ static atomic_t close_after;
 static atomic_t close_announced;
 /* The chunk after which the host pauses before reading the next request, 0 for none. */
 static atomic_t pause_after;
+/* The chunk whose answer the host cuts off halfway through its body, then closes; 0 for none. */
+static atomic_t cut_at;
 static atomic_t server_stop;
 static int listener = -1;
 
@@ -79,6 +81,7 @@ static void reset_seen(atomic_val_t limit) {
   atomic_set(&leaks, 0);
   atomic_set(&close_after, 0);
   atomic_set(&pause_after, 0);
+  atomic_set(&cut_at, 0);
   k_mutex_lock(&seen.lock, K_FOREVER);
   seen.requests = 0;
   seen.path[0] = '\0';
@@ -241,6 +244,7 @@ static bool serve(int sock) {
   seen.requests++;
   bool closing = seen.requests == (int)atomic_get(&close_after);
   bool pausing = seen.requests == (int)atomic_get(&pause_after);
+  bool cutting = seen.requests == (int)atomic_get(&cut_at);
   strcpy(seen.path, path);
   strcpy(seen.auth, auth);
   k_mutex_unlock(&seen.lock);
@@ -277,6 +281,13 @@ static bool serve(int sock) {
       start, end, IMAGE_SIZE, end - start + 1,
       closing && atomic_get(&close_announced) ? "Connection: close\r\n" : ""
   );
+
+  if (cutting) {
+    if (send_all(sock, head, (size_t)head_len) == 0) {
+      (void)send_all(sock, image + start, (size_t)(end - start + 1) / 2);
+    }
+    return false;
+  }
 
   bool sent = send_all(sock, head, (size_t)head_len) == 0 &&
               send_all(sock, image + start, (size_t)(end - start + 1)) == 0;
@@ -489,6 +500,30 @@ ZTEST(coap_fota, test_announced_close_reconnects_and_resumes) {
 
 ZTEST(coap_fota, test_silent_close_reconnects_and_resumes) {
   assert_close_resumes("1.5.1", false);
+}
+
+/* A connection lost partway through a chunk's body is a real failure, not an idle close: it spends
+ * a chunk retry (none here, so the call ends) rather than being redone, and the next call resumes
+ * from what reached flash. */
+ZTEST(coap_fota, test_close_mid_body_spends_a_retry_and_resumes) {
+  struct pigeon_fota_info info = target("1.8.0");
+
+  reset_seen(-1);
+  atomic_set(&cut_at, 2);
+  zassert_true(pigeon_fota_apply(&info) < 0, "a cut chunk was taken as an idle close");
+
+  k_mutex_lock(&seen.lock, K_FOREVER);
+  zassert_equal(seen.requests, 2, "%d chunk requests", seen.requests);
+  k_mutex_unlock(&seen.lock);
+
+  reset_seen(-1);
+  zassert_ok(pigeon_fota_apply(&info));
+
+  k_mutex_lock(&seen.lock, K_FOREVER);
+  zassert_equal(seen.starts[0], CHUNK, "resumed from %ld", seen.starts[0]);
+  zassert_equal(seen.requests, 3);
+  k_mutex_unlock(&seen.lock);
+  assert_slot_holds_image();
 }
 
 /* No connection outlives a download, whether it succeeded, was refused, or failed after a chunk
