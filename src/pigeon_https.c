@@ -1210,15 +1210,13 @@ void pigeon_transport_download_firmware_done(void) {
 
   pigeon_https_fota_close();
 
-  /* The one line that shows whether the connection held, at a log level a release build keeps
-   * when it did not. */
-  if (pigeon_https_fota_connects > 1) {
+  /* The one line that shows whether the connection held. WRN even when it did, since release
+   * builds keep only WRN and a missing line would read the same as a done call that never ran. */
+  if (pigeon_https_fota_connects > 0) {
     LOG_WRN(
         "FOTA: %u TLS connects for %u chunks", (unsigned)pigeon_https_fota_connects,
         (unsigned)pigeon_https_fota_chunks
     );
-  } else if (pigeon_https_fota_connects == 1) {
-    LOG_INF("FOTA: 1 TLS connect for %u chunks", (unsigned)pigeon_https_fota_chunks);
   }
   pigeon_https_fota_connects = 0;
   pigeon_https_fota_chunks = 0;
