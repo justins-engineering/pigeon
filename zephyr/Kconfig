@@ -583,7 +583,10 @@ config PIGEON_LOG_UPLOAD
     each TELEMETRY frame that sent, on that frame's connection. There
     is no timer and no size trigger, since each would be a radio
     access. A record over 1255 bytes is dropped and counted. It needs
-    CONFIG_LOG_MODE_DEFERRED, which the build checks.
+    CONFIG_LOG_MODE_DEFERRED, which the build checks, and one thread
+    driving log processing (the log thread, or a single caller of
+    log_process()), which it cannot: two callers would interleave
+    their bytes in the one record buffer.
 
     Requires a log mode that dispatches to backends, i.e. NOT
     CONFIG_LOG_MODE_MINIMAL (which never calls a backend at all, so
