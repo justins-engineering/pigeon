@@ -764,7 +764,7 @@ config PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST
   range 1 4
   help
     Each frame carries 1280 image bytes, and the platform sends a
-    request's frames about 0.8 s apart (F0), so one frame a request keeps
+    request's frames about 0.8 s apart, so one frame a request keeps
     every reply to a single downlink, the shape the network was measured
     to hold. More frames a request mean fewer uplinks and a longer
     connection per request. Sets CONFIG_PIGEON_FOTA_CHUNK_SIZE.
@@ -774,13 +774,13 @@ config PIGEON_NIDD_FOTA_RESEND_MS
   default 2500
   range 1000 10000
   help
-    A reply took 2.12 s median and 3.03 s at most from the request (F0),
-    and the network released the connection 2.9 to 3.2 s after its last
+    A reply took 2.12 s median and 3.03 s at most from the request, and
+    the network released the connection 2.9 to 3.2 s after its last
     downlink, after which a reply goes to paging and may be lost. Asking
     again at 2.5 s keeps the connection up and repairs a lost reply
     without waiting for the loop's backoff. Counted from the request's
     send returning, so time spent opening the connection is not part of
-    it. An estimate until a full transfer on the bench measures it.
+    it.
 
 config PIGEON_NIDD_FOTA_SENDS
   int "Requests sent for one slice before the FOTA loop retries it"
@@ -788,7 +788,7 @@ config PIGEON_NIDD_FOTA_SENDS
   range 1 10
   help
     At the default resend interval four sends span 10 s, past the latest
-    re-paged reply F0 saw (9.96 s). After that the pull answers
+    re-paged reply measured (9.96 s). After that the pull answers
     -ETIMEDOUT and CONFIG_PIGEON_FOTA_CHUNK_RETRIES and its backoff take
     over, each retry likely on a new connection.
 
