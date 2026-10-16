@@ -925,9 +925,16 @@ static void pigeon_nidd_handle(const uint8_t *frame, size_t len) {
   size_t header = 0;
   size_t body_len;
   pigeon_event_cb_t cb;
+  bool dump = true;
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  /* The image's SHA-256 checks a chunk, and hundreds of dumps a transfer would drown the log. */
+  dump = len == 0 || frame[0] != PIGEON_NIDD_FOTA_CHUNK;
+#endif
   /* The bench's byte-for-byte evidence. Uplinks are never dumped: HELLO carries the key. */
-  LOG_HEXDUMP_DBG(frame, len, "NIDD downlink");
+  if (dump) {
+    LOG_HEXDUMP_DBG(frame, len, "NIDD downlink");
+  }
 
   if (len < 1 + PIGEON_NIDD_TAG_CHARS) {
     LOG_WRN("NIDD: dropped a %u-byte frame: too short", (unsigned int)len);
