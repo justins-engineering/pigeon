@@ -1470,6 +1470,9 @@ int pigeon_transport_download_firmware(
             pigeon_nidd_fota_request(&pigeon_nidd_fota, pigeon_nidd_tx), "FOTA_REQ"
         );
       }
+      if (!err) {
+        pigeon_nidd_fota_sent(&pigeon_nidd_fota, k_uptime_get());
+      }
     }
     k_mutex_unlock(&pigeon_nidd_lock);
 

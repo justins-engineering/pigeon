@@ -778,8 +778,9 @@ config PIGEON_NIDD_FOTA_RESEND_MS
     and the network released the connection 2.9 to 3.2 s after its last
     downlink, after which a reply goes to paging and may be lost. Asking
     again at 2.5 s keeps the connection up and repairs a lost reply
-    without waiting for the loop's backoff. An estimate until a full
-    transfer on the bench measures it.
+    without waiting for the loop's backoff. Counted from the request's
+    send returning, so time spent opening the connection is not part of
+    it. An estimate until a full transfer on the bench measures it.
 
 config PIGEON_NIDD_FOTA_SENDS
   int "Requests sent for one slice before the FOTA loop retries it"

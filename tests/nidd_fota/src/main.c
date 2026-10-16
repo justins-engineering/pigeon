@@ -329,7 +329,9 @@ ZTEST(nidd_fota, test_next_resends_on_quiet_and_gives_up) {
   int64_t until = 0;
 
   pigeon_nidd_fota_begin(&p, SHA256, 0, slot_buf, 2 * CHUNK, 2500, 4);
-  zassert_equal(pigeon_nidd_fota_next(&p, 1000, &until), PIGEON_NIDD_FOTA_SEND);
+  zassert_equal(pigeon_nidd_fota_next(&p, 0, &until), PIGEON_NIDD_FOTA_SEND);
+  /* A send that had to open the connection first: the quiet time starts once it returns. */
+  pigeon_nidd_fota_sent(&p, 1000);
   zassert_equal(pigeon_nidd_fota_next(&p, 1000, &until), PIGEON_NIDD_FOTA_WAIT);
   zassert_equal(until, 3500);
 
@@ -342,6 +344,7 @@ ZTEST(nidd_fota, test_next_resends_on_quiet_and_gives_up) {
 
   for (int64_t t = 5500; t <= 13000; t += 2500) {
     zassert_equal(pigeon_nidd_fota_next(&p, t, &until), PIGEON_NIDD_FOTA_SEND, "at %lld", t);
+    pigeon_nidd_fota_sent(&p, t);
   }
   zassert_equal(pigeon_nidd_fota_next(&p, 15499, &until), PIGEON_NIDD_FOTA_WAIT);
   zassert_equal(pigeon_nidd_fota_next(&p, 15500, &until), PIGEON_NIDD_FOTA_TIMEOUT);
@@ -350,6 +353,7 @@ ZTEST(nidd_fota, test_next_resends_on_quiet_and_gives_up) {
   /* FOTA_NONE ends it at once. */
   pigeon_nidd_fota_begin(&p, SHA256, 0, slot_buf, CHUNK, 2500, 4);
   zassert_equal(pigeon_nidd_fota_next(&p, 0, &until), PIGEON_NIDD_FOTA_SEND);
+  pigeon_nidd_fota_sent(&p, 0);
   p.none = true;
   zassert_equal(pigeon_nidd_fota_next(&p, 10, &until), PIGEON_NIDD_FOTA_NONE);
 }
@@ -374,6 +378,7 @@ ZTEST(nidd_fota, test_done_mid_image_keeps_the_radio) {
   memset(plain, 0x42, CHUNK);
   pigeon_nidd_fota_begin(&p, SHA256, 0, slot_buf, CHUNK, 2500, 4);
   (void)pigeon_nidd_fota_next(&p, 0, &until);
+  pigeon_nidd_fota_sent(&p, 0);
   zassert_equal(offer(&p, 0, 2 * CHUNK, plain, CHUNK), PIGEON_NIDD_FOTA_ACCEPTED);
   zassert_equal(pigeon_nidd_fota_next(&p, 10, &until), PIGEON_NIDD_FOTA_DONE);
   zassert_false(pigeon_nidd_fota_release_due(&p), "the next request follows at once");
@@ -550,6 +555,7 @@ static int pull(uint32_t offset, uint32_t want) {
     switch (pigeon_nidd_fota_next(&p, now_ms, &until)) {
       case PIGEON_NIDD_FOTA_SEND:
         platform_serve(req, pigeon_nidd_fota_request(&p, req));
+        pigeon_nidd_fota_sent(&p, now_ms);
         break;
       case PIGEON_NIDD_FOTA_WAIT:
         deliver_until(&p, until);
@@ -711,6 +717,7 @@ ZTEST(nidd_fota_transfer, test_platform_without_the_image_stops_at_once) {
   pigeon_nidd_fota_begin(&p, SHA256, 0, chunk_buf, CHUNK, RESEND_MS, SENDS);
   zassert_equal(pigeon_nidd_fota_next(&p, now_ms, &until), PIGEON_NIDD_FOTA_SEND);
   platform_serve(req, pigeon_nidd_fota_request(&p, req));
+  pigeon_nidd_fota_sent(&p, now_ms);
   zassert_equal(pigeon_nidd_fota_next(&p, now_ms, &until), PIGEON_NIDD_FOTA_WAIT);
   deliver_until(&p, until);
   zassert_equal(pigeon_nidd_fota_next(&p, now_ms, &until), PIGEON_NIDD_FOTA_NONE);

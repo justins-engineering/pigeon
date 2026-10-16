@@ -58,8 +58,11 @@ enum pigeon_nidd_fota_step pigeon_nidd_fota_next(
     return PIGEON_NIDD_FOTA_TIMEOUT;
   }
   p->idle_sends++;
-  p->last_ms = now_ms;
   return PIGEON_NIDD_FOTA_SEND;
+}
+
+void pigeon_nidd_fota_sent(struct pigeon_nidd_fota_pull *p, int64_t now_ms) {
+  p->last_ms = now_ms;
 }
 
 /* Writes n in decimal at out. Returns the digits written. */

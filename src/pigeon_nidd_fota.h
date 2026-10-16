@@ -49,7 +49,7 @@ struct pigeon_nidd_fota_pull {
   uint8_t idle_sends; /* requests since the last accepted chunk */
   uint8_t max_sends;
   uint32_t resend_ms;
-  int64_t last_ms; /* the last request or accepted chunk */
+  int64_t last_ms; /* the last request sent or chunk accepted */
 };
 
 enum pigeon_nidd_fota_step {
@@ -79,12 +79,16 @@ void pigeon_nidd_fota_begin(
 );
 
 /*
- * What to do at now_ms. SEND counts a request, so call it once per request sent; WAIT sets
- * *until_ms.
+ * What to do at now_ms. SEND counts a request, so call it once per request sent, and
+ * pigeon_nidd_fota_sent() once that request has left; WAIT sets *until_ms.
  */
 enum pigeon_nidd_fota_step pigeon_nidd_fota_next(
     struct pigeon_nidd_fota_pull *p, int64_t now_ms, int64_t *until_ms
 );
+
+/* Starts the quiet time from a request's send returning, since opening the connection for it can
+ * take seconds that no reply could have used. */
+void pigeon_nidd_fota_sent(struct pigeon_nidd_fota_pull *p, int64_t now_ms);
 
 /* Writes the FOTA_REQ for the first missing chunk to the end of the pull into out, which holds
  * PIGEON_NIDD_FOTA_REQ_MAX. Returns its length. */
