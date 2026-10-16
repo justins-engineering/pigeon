@@ -47,6 +47,8 @@ static atomic_t serve_left;
  * says so first. */
 static atomic_t close_after;
 static atomic_t close_announced;
+/* The chunk after which the host pauses before reading the next request, 0 for none. */
+static atomic_t pause_after;
 static atomic_t server_stop;
 static int listener = -1;
 
@@ -76,6 +78,7 @@ static void reset_seen(atomic_val_t limit) {
   atomic_set(&accepts, 0);
   atomic_set(&leaks, 0);
   atomic_set(&close_after, 0);
+  atomic_set(&pause_after, 0);
   k_mutex_lock(&seen.lock, K_FOREVER);
   seen.requests = 0;
   seen.path[0] = '\0';
@@ -237,6 +240,7 @@ static bool serve(int sock) {
   }
   seen.requests++;
   bool closing = seen.requests == (int)atomic_get(&close_after);
+  bool pausing = seen.requests == (int)atomic_get(&pause_after);
   strcpy(seen.path, path);
   strcpy(seen.auth, auth);
   k_mutex_unlock(&seen.lock);
@@ -274,8 +278,14 @@ static bool serve(int sock) {
       closing && atomic_get(&close_announced) ? "Connection: close\r\n" : ""
   );
 
-  return send_all(sock, head, (size_t)head_len) == 0 &&
-         send_all(sock, image + start, (size_t)(end - start + 1)) == 0 && !closing;
+  bool sent = send_all(sock, head, (size_t)head_len) == 0 &&
+              send_all(sock, image + start, (size_t)(end - start + 1)) == 0;
+
+  if (pausing) {
+    k_msleep(200);
+  }
+
+  return sent && !closing;
 }
 
 static void server_run(void *p1, void *p2, void *p3) {
@@ -695,4 +705,55 @@ ZTEST(coap_fota, test_https_shadow_report_over_the_cap_sends_nothing) {
   k_mutex_lock(&seen.lock, K_FOREVER);
   zassert_equal(seen.shadow_requests, 0);
   k_mutex_unlock(&seen.lock);
+}
+
+static struct pigeon_fota_info concurrent_info;
+static int concurrent_err;
+K_THREAD_STACK_DEFINE(apply_stack, 16384);
+static struct k_thread apply_thread;
+
+static void apply_entry(void *p1, void *p2, void *p3) {
+  ARG_UNUSED(p1);
+  ARG_UNUSED(p2);
+  ARG_UNUSED(p3);
+  concurrent_err = pigeon_fota_apply(&concurrent_info);
+}
+
+/* A shadow fallback during a download closes the kept image connection rather than open a third
+ * secure socket beside it, and the download reconnects at its next chunk. The host pauses after
+ * the first chunk so the fallback asks while the download is under way. */
+ZTEST(coap_fota, test_fallback_during_download_closes_the_image_connection) {
+  struct pigeon_shadow_doc doc;
+
+  serve_shadow_json(200, shadow_json);
+  atomic_set(&pause_after, 1);
+  concurrent_info = target("1.7.0");
+  k_thread_create(
+      &apply_thread, apply_stack, K_THREAD_STACK_SIZEOF(apply_stack), apply_entry, NULL, NULL,
+      NULL, K_PRIO_PREEMPT(2), 0, K_NO_WAIT
+  );
+
+  for (int i = 0; i < 200; i++) {
+    k_mutex_lock(&seen.lock, K_FOREVER);
+    int requests = seen.requests;
+    k_mutex_unlock(&seen.lock);
+
+    if (requests >= 1) {
+      break;
+    }
+    k_msleep(10);
+  }
+
+  zassert_ok(pigeon_https_shadow_get(&doc));
+  zassert_ok(k_thread_join(&apply_thread, K_SECONDS(30)));
+  zassert_ok(concurrent_err);
+  wait_server_idle();
+  zassert_equal(atomic_get(&leaks), 0, "the fallback waited out the kept connection");
+  zassert_equal(atomic_get(&accepts), 3, "%ld connections", (long)atomic_get(&accepts));
+
+  k_mutex_lock(&seen.lock, K_FOREVER);
+  zassert_equal(seen.shadow_requests, 1);
+  zassert_equal(seen.requests, 4, "%d chunk requests", seen.requests);
+  k_mutex_unlock(&seen.lock);
+  assert_slot_holds_image();
 }

@@ -1252,6 +1252,10 @@ int pigeon_https_shadow_get(struct pigeon_shadow_doc *out) {
 
   (void)pigeon_transport_lock(K_FOREVER);
 
+  /* Beside the DTLS socket and a kept image connection, the fallback's socket would be the third
+   * secure socket on a modem that allows three. The download reconnects at its next chunk. */
+  pigeon_https_fota_close();
+
   int err = pigeon_https_shadow_get_with(&pigeon_https_fallback_bufs, out, &status);
 
   pigeon_transport_unlock();
@@ -1267,6 +1271,9 @@ int pigeon_https_shadow_report(int32_t current_version, const char *current_conf
   uint16_t status;
 
   (void)pigeon_transport_lock(K_FOREVER);
+
+  /* As for the GET. */
+  pigeon_https_fota_close();
 
   int err = pigeon_https_shadow_report_with(
       &pigeon_https_fallback_bufs, current_version, current_config, &status
