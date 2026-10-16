@@ -242,6 +242,21 @@ ZTEST(nidd_fota, test_request_asks_from_the_first_missing_chunk) {
   zassert_mem_equal(&req[17], " 3840 2564\n", 11);
 }
 
+ZTEST(nidd_fota, test_api_chunk_vector_decodes_to_its_bytes) {
+  /* docs/api.md's FOTA_CHUNK vector less its type byte and tag: the last five bytes of a
+   * 1285-byte image, answering the FOTA_REQ vector above. */
+  static const uint8_t body[] = "0123456789abcdef 1280 1285\n\x01\x01\x03\x11\xff\x01";
+  struct pigeon_nidd_fota_pull p;
+  struct pigeon_nidd_fota_chunk c;
+
+  zassert_ok(pigeon_nidd_fota_parse(body, sizeof(body) - 1, &c));
+  pigeon_nidd_fota_begin(&p, SHA256, 1280, slot_buf, 5, 2500, 4);
+  zassert_equal(pigeon_nidd_fota_accept(&p, &c, 0), PIGEON_NIDD_FOTA_ACCEPTED);
+  zassert_mem_equal(slot_buf, ((uint8_t[]){0x00, 0x00, 0x11, 0xff, 0x00}), 5);
+  zassert_equal(p.total, 1285);
+  zassert_true(pigeon_nidd_fota_release_due(&p));
+}
+
 ZTEST(nidd_fota, test_parse_takes_the_header_and_refuses_anything_else) {
   struct pigeon_nidd_fota_chunk c;
   static const char good[] = "0123456789abcdef 1280 13317\n\x02\x11";
