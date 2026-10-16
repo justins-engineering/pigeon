@@ -110,7 +110,8 @@ enum pigeon_nidd_fota_verdict pigeon_nidd_fota_accept(
 bool pigeon_nidd_fota_none_names(const struct pigeon_nidd_fota_pull *p, uint32_t arg);
 
 /* Whether the radio may go once this pull ends: it failed, or it brought the image's last byte.
- * After any other pull the next request follows at once, on the same connection. */
+ * After any other pull the next request follows at once, on the same connection, or the loop
+ * stops and pigeon_transport_download_firmware_done() lets the radio go. */
 bool pigeon_nidd_fota_release_due(const struct pigeon_nidd_fota_pull *p);
 
 #endif /* PIDGEIOT_PIGEON_NIDD_FOTA_H_ */

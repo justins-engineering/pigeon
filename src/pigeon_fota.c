@@ -650,6 +650,11 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
 #endif
   }
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  /* A stop after a chunk mid-image would otherwise leave the radio up waiting for a request. */
+  pigeon_transport_download_firmware_done();
+#endif
+
   if (failed) {
 #if defined(CONFIG_PIGEON_FOTA_ATTEMPT_BUDGET)
     /* A continuation that never got past its resume point made no progress

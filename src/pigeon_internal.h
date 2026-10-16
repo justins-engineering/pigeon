@@ -221,6 +221,13 @@ int pigeon_transport_download_firmware(
  * zeroed.
  */
 int pigeon_transport_firmware_target(const char *sha256);
+
+/*
+ * Ends a download however it ended: asks for the radio release that a pull bringing a chunk
+ * mid-image leaves to the next request. pigeon_fota_apply() calls it once after its download
+ * loop. Implemented in pigeon_nidd.c.
+ */
+void pigeon_transport_download_firmware_done(void);
 #endif
 #endif /* CONFIG_PIGEON_FOTA */
 

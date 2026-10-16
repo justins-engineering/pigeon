@@ -1422,6 +1422,11 @@ int pigeon_transport_firmware_target(const char *sha256) {
   return 0;
 }
 
+void pigeon_transport_download_firmware_done(void) {
+  /* One a failed pull already scheduled keeps its time. */
+  (void)k_work_schedule(&pigeon_nidd_release_work, K_MSEC(CONFIG_PIGEON_NIDD_RAI_IDLE_MS));
+}
+
 /* One slice of the image, asked for in FOTA_REQ frames until every chunk of it has arrived; see
  * pigeon_nidd_fota.h for the rule and pigeon_internal.h for the answers. */
 int pigeon_transport_download_firmware(
