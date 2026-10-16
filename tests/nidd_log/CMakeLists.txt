@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.20.0)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # As tests/telemetry_batch: the module for its include path, the sources under test compiled
-# straight into the app. pigeon_nidd.c needs the nRF91 modem, so its two pure halves are tested
-# here instead.
+# straight into the app. pigeon_nidd.c needs the nRF91 modem, so the pure parts of its LOG frame
+# are tested here instead.
 list(APPEND ZEPHYR_EXTRA_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})

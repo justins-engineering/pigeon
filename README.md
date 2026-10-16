@@ -84,7 +84,7 @@ byte; this table summarises it:
 |---|---|---|---|
 | `0x01` | `TELEMETRY` | device to platform | `<sequence>\n`, then a telemetry route body, flat or batched |
 | `0x02` | `SHADOW_REPORT` | device to platform | A shadow report route body |
-| `0x03` | reserved | device to platform | Log upload, not offered |
+| `0x03` | `LOG` | device to platform | `<sequence>\n`, an encoding byte, then whole dictionary log records in that encoding |
 | `0x04` | `HELLO` | device to platform | The claim key as 32 lowercase hex characters |
 | `0x81` | `SHADOW` | platform to device | `<target_version> <current_version>\n`, `target_config`, tag |
 | `0x82` | `STATUS` | platform to device | `<code> <arg>\n`, tag; codes `0` STORED, `1` PAUSED, `2` UNCLAIMED |
@@ -93,11 +93,21 @@ byte; this table summarises it:
 No frame holds a NUL byte. A platform frame ends in a 16-character tag,
 the lowercase hex of the first 8 bytes of HMAC-SHA256 over every byte
 before it, keyed by the claim key; the library drops a frame whose tag
-does not verify. Device frames carry no tag. A `TELEMETRY` frame opens with
-its send sequence, a u32 in decimal that starts at a random value each boot
-and counts up by one per frame: the carrier can deliver one frame twice,
-and the platform stores a frame it has already seen only once, so the
-sequence is what keeps two sends of the same readings apart.
+does not verify. Device frames carry no tag. A `TELEMETRY` or `LOG` frame
+opens with its send sequence, a u32 in decimal that starts at a random
+value each boot and counts up by one per frame of either type: the carrier
+can deliver one frame twice, and the platform stores a frame it has
+already seen only once, so the sequence is what keeps two sends of the
+same readings or records apart.
+
+With `CONFIG_PIGEON_LOG_UPLOAD`, the log backend keeps whole dictionary
+records and sends them as up to `CONFIG_PIGEON_NIDD_LOG_FRAMES_PER_WAKE`
+(default 1) `LOG` frames after each `TELEMETRY` frame that sent, on the
+connection it opened, so logs cost no radio access of their own. Each frame
+holds at most 1255 bytes of records; one larger record is dropped and
+counted. The records travel COBS-encoded (encoding byte `c`), which keeps
+the frame NUL-free; `CONFIG_PIGEON_NIDD_LOG_RAW` (byte `r`) is for a
+carrier proven to pass NULs uplink. It needs `CONFIG_LOG_MODE_DEFERRED`.
 
 What the connector asks of the device, and what the library does about it:
 
