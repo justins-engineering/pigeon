@@ -11,6 +11,7 @@
  *   ./build_nidd_fota/zephyr/zephyr.exe
  */
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/ztest.h>
@@ -353,6 +354,19 @@ ZTEST(nidd_fota, test_next_resends_on_quiet_and_gives_up) {
   zassert_equal(pigeon_nidd_fota_next(&p, 10, &until), PIGEON_NIDD_FOTA_NONE);
 }
 
+ZTEST(nidd_fota, test_fota_none_counts_only_for_its_own_image) {
+  struct pigeon_nidd_fota_pull p;
+
+  /* docs/api.md's STATUS FOTA_NONE vector, `3 19088743`, names 0123456789abcdef. */
+  pigeon_nidd_fota_begin(&p, SHA256, 0, slot_buf, CHUNK, 2500, 4);
+  zassert_true(pigeon_nidd_fota_none_names(&p, 19088743));
+  zassert_false(pigeon_nidd_fota_none_names(&p, 19088744));
+  zassert_false(pigeon_nidd_fota_none_names(&p, 0));
+
+  pigeon_nidd_fota_begin(&p, "fedcba9876543210" SHA256, 0, slot_buf, CHUNK, 2500, 4);
+  zassert_true(pigeon_nidd_fota_none_names(&p, 0xfedcba98));
+}
+
 ZTEST(nidd_fota, test_done_mid_image_keeps_the_radio) {
   struct pigeon_nidd_fota_pull p;
   int64_t until;
@@ -399,7 +413,7 @@ static int64_t now_ms;
 struct delivery {
   int64_t at;
   bool none;
-  uint32_t offset;
+  uint32_t offset; /* a FOTA_NONE's argument */
 };
 
 static struct {
@@ -436,6 +450,15 @@ static void quiet_until(int64_t t) {
   net.max_quiet = MAX(net.max_quiet, t - last);
 }
 
+/* dovecote's fota_none_arg(): the first 8 hex characters of the image's sha16, as a number. */
+static uint32_t none_arg(const uint8_t *sha16) {
+  char hex[9];
+
+  memcpy(hex, sha16, 8);
+  hex[8] = '\0';
+  return (uint32_t)strtoul(hex, NULL, 16);
+}
+
 /* The platform's half: dovecote's FOTA_REQ arm and its chunk tail. */
 static void platform_serve(const uint8_t *req, size_t len) {
   struct pigeon_nidd_fota_chunk c;
@@ -457,7 +480,7 @@ static void platform_serve(const uint8_t *req, size_t len) {
   as_chunk[len - 1] = 0x01;
   zassert_ok(pigeon_nidd_fota_parse(as_chunk, len, &c));
   if (memcmp(c.sha16, IMG_SHA, 16) != 0) {
-    enqueue(now_ms + RTT_MS + net.extra_ms, true, 0);
+    enqueue(now_ms + RTT_MS + net.extra_ms, true, none_arg(c.sha16));
     return;
   }
 
@@ -498,7 +521,9 @@ static void deliver_until(struct pigeon_nidd_fota_pull *p, int64_t until) {
   quiet_until(now_ms);
   net.last_down = now_ms;
   if (d.none) {
-    p->none = true;
+    if (pigeon_nidd_fota_none_names(p, d.offset)) {
+      p->none = true;
+    }
     return;
   }
 
@@ -691,6 +716,16 @@ ZTEST(nidd_fota_transfer, test_platform_without_the_image_stops_at_once) {
   zassert_equal(pigeon_nidd_fota_next(&p, now_ms, &until), PIGEON_NIDD_FOTA_NONE);
   zassert_equal(now_ms, RTT_MS);
   zassert_equal(net.requests, 1);
+}
+
+ZTEST(nidd_fota_transfer, test_fota_none_for_another_image_is_ignored) {
+  uint32_t offset = 0;
+
+  /* A late answer to a request for the image assigned before, landing inside the first pull. */
+  enqueue(1000, true, none_arg((const uint8_t *)SHA256));
+  zassert_ok(fetch(&offset, CHUNK, 0));
+  zassert_mem_equal(flashed, img, IMG_SIZE);
+  zassert_equal(net.requests, 41);
 }
 
 static bool dead_after_request_4(int request, int k) {

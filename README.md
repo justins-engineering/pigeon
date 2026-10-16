@@ -124,8 +124,10 @@ releases about 3 s after its last downlink, and after
 `CONFIG_PIGEON_NIDD_FOTA_SENDS` (4) requests it hands the FOTA loop
 `-ETIMEDOUT` for its own retry. A chunk is accepted once, by image and
 offset; copies and late arrivals are dropped. `FOTA_REQ` is not billable,
-so a paused account still receives firmware, and `STATUS FOTA_NONE` means
-the platform no longer offers that image, which stops the update.
+so a paused account still receives firmware, and `STATUS FOTA_NONE` naming
+the image being pulled means the platform no longer offers it, which stops
+the update; one naming another image answers a late copy of an older
+request and is ignored.
 `CONFIG_PIGEON_FOTA_WINDOW_SEC` (60 on NIDD) ends each `pigeon_fota_apply()`
 call with `-ETIME` after that long, progress kept, so an update spreads
 over many wakes; 0 runs it in one session. Resume, the attempt budget, the

@@ -174,6 +174,18 @@ enum pigeon_nidd_fota_verdict pigeon_nidd_fota_accept(
   return PIGEON_NIDD_FOTA_ACCEPTED;
 }
 
+bool pigeon_nidd_fota_none_names(const struct pigeon_nidd_fota_pull *p, uint32_t arg) {
+  uint32_t mine = 0;
+
+  /* pigeon_transport_firmware_target() admits only lowercase hex. */
+  for (size_t i = 0; i < 8; i++) {
+    char ch = p->sha16[i];
+
+    mine = mine << 4 | (uint32_t)(ch <= '9' ? ch - '0' : ch - 'a' + 10);
+  }
+  return mine == arg;
+}
+
 bool pigeon_nidd_fota_release_due(const struct pigeon_nidd_fota_pull *p) {
   return !pigeon_nidd_fota_complete(p) || p->start + p->want >= p->total;
 }

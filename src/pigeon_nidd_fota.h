@@ -100,6 +100,11 @@ enum pigeon_nidd_fota_verdict pigeon_nidd_fota_accept(
     struct pigeon_nidd_fota_pull *p, const struct pigeon_nidd_fota_chunk *c, int64_t now_ms
 );
 
+/* Whether a STATUS FOTA_NONE answers this pull: its argument is the first 8 hex characters of
+ * the image's sha16, as a number, and one naming another image answers a late copy of an older
+ * request. */
+bool pigeon_nidd_fota_none_names(const struct pigeon_nidd_fota_pull *p, uint32_t arg);
+
 /* Whether the radio may go once this pull ends: it failed, or it brought the image's last byte.
  * After any other pull the next request follows at once, on the same connection. */
 bool pigeon_nidd_fota_release_due(const struct pigeon_nidd_fota_pull *p);

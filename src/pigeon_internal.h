@@ -217,7 +217,8 @@ int pigeon_transport_download_firmware(
  * FOTA_REQ carries and the HTTPS route does not need; -EINVAL for anything else.
  * pigeon_fota_apply() calls it before its first download. The NIDD fetch fills buf exactly or
  * fails: -ETIMEDOUT when no reply came after CONFIG_PIGEON_NIDD_FOTA_SENDS requests, -ENOENT
- * when the platform answered FOTA_NONE (no such image), never -EAGAIN; res is zeroed.
+ * when the platform answered FOTA_NONE naming this image (no such image), never -EAGAIN; res is
+ * zeroed.
  */
 int pigeon_transport_firmware_target(const char *sha256);
 #endif

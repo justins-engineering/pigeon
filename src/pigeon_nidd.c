@@ -858,6 +858,10 @@ static void pigeon_nidd_on_status(uint32_t code, uint32_t arg, struct pigeon_nid
 #if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
     case PIGEON_NIDD_FOTA_NONE:
       if (pigeon_nidd_fota_active) {
+        if (!pigeon_nidd_fota_none_names(&pigeon_nidd_fota, arg)) {
+          LOG_INF("NIDD: ignored STATUS FOTA_NONE %u: it names another image", arg);
+          return;
+        }
         LOG_INF("NIDD: STATUS FOTA_NONE: the platform holds no such firmware target");
         pigeon_nidd_fota.none = true;
         k_sem_give(&pigeon_nidd_fota_sem);
