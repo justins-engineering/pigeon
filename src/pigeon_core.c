@@ -32,7 +32,10 @@ LOG_MODULE_REGISTER(pigeon, CONFIG_PIGEON_LOG_LEVEL);
  * a spurious "sec_tag not found" on a tag that is demonstrably present.
  *
  * pigeon_https.c also depends on it to guard its module-global request
- * state, so it holds the lock across a whole connect/request/close.
+ * state, so it holds the lock across a whole connect/request/close, except
+ * that a firmware download's connection stays open between chunks: each
+ * chunk's request, and every touch of that socket, is under the lock, while
+ * the idle connection between them holds nothing.
  * pigeon_ws.c shares no state with it and takes the lock only around its
  * own connect -- the one point where both modules can be handshaking at
  * once. Nothing holds it across an established session's traffic:
