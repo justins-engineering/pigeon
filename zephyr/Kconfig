@@ -618,7 +618,10 @@ config PIGEON_NIDD_LOG_FRAMES_PER_WAKE
   help
     Each frame carries at most 1255 bytes of whole records and rides
     the connection the TELEMETRY frame opened, so it costs no radio
-    access of its own. Two drain the default 2048-byte ring.
+    access of its own. Two drain the default 2048-byte ring. Each
+    send holds the module lock for up to the socket's 30 s send
+    timeout, so a pigeon_shadow_report() from another thread can give
+    up meanwhile with -EBUSY.
 
 choice PIGEON_NIDD_LOG_ENCODING
   prompt "LOG frame encoding"
