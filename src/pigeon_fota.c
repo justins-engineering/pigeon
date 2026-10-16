@@ -547,6 +547,20 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
         wait_s = CONFIG_PIGEON_FOTA_RETRY_AFTER_MAX_SEC;
       }
 
+#if CONFIG_PIGEON_FOTA_WINDOW_SEC > 0
+      /* A backoff that outlasts the window would only delay the stop at the top of the loop. */
+      if (k_uptime_get() + (int64_t)wait_s * MSEC_PER_SEC >= window_end) {
+        LOG_INF(
+            "FOTA: update window over at %zu/%zu bytes, last request %d; the next call resumes "
+            "here",
+            offset, total_size, err
+        );
+        err = -ETIME;
+        failed = true;
+        break;
+      }
+#endif
+
       LOG_WRN("FOTA: chunk download failed at offset %zu: %d (retry %u/%u in %us)", offset, err,
               transient_retries, (unsigned)CONFIG_PIGEON_FOTA_CHUNK_RETRIES, wait_s);
       k_sleep(K_SECONDS(wait_s));

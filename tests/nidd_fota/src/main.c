@@ -593,7 +593,13 @@ static int fetch(uint32_t *offset, uint32_t chunk_size, uint32_t window_sec) {
       if (++retries > LOOP_RETRIES) {
         return err;
       }
-      now_ms += (int64_t)(2 << (retries - 1)) * 1000;
+
+      int64_t backoff = (int64_t)(2 << (retries - 1)) * 1000;
+
+      if (window_sec && now_ms + backoff >= window_end) {
+        return -ETIME;
+      }
+      now_ms += backoff;
       continue;
     }
     memcpy(&flashed[*offset], chunk_buf, want);
@@ -809,6 +815,23 @@ ZTEST(nidd_fota_transfer, test_budget_is_spent_by_windows_that_move_nothing) {
   net.lose = NULL;
   zassert_ok(attempt(&offset, 8, 0));
   zassert_mem_equal(flashed, img, IMG_SIZE);
+}
+
+static bool dead_from_request_22(int request, int k) {
+  ARG_UNUSED(k);
+  return request >= 22;
+}
+
+ZTEST(nidd_fota_transfer, test_window_skips_a_backoff_that_would_outlast_it) {
+  uint32_t offset = 0;
+
+  /* The link goes near the end of the window: a failed pull, a 2 s backoff, a failed pull that
+   * ends past the window, and then no 4 s backoff before the stop. */
+  net.lose = dead_from_request_22;
+  zassert_equal(fetch(&offset, CHUNK, 60), -ETIME);
+  zassert_equal(offset, 22 * CHUNK);
+  zassert_true(last_pull_start < 60000);
+  zassert_equal(now_ms - last_pull_start, SENDS * RESEND_MS, "stopped as the pull ended");
 }
 
 static bool lose_every_fifth(int request, int k) {

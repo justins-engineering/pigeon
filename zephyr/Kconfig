@@ -802,8 +802,11 @@ config PIGEON_FOTA_WINDOW_SEC
   help
     0 fetches the whole image in one call. A positive value ends
     pigeon_fota_apply() with -ETIME once this long has passed since its
-    first request, plus at most the wait of the request then under way,
-    with the progress kept for the next call to resume. NIDD defaults to
+    first request, with the progress kept for the next call to resume.
+    The request then under way still runs out: up to
+    CONFIG_PIGEON_NIDD_FOTA_SENDS sends with no reply (10 s at the
+    defaults), plus any wait to open the connection for them. A retry
+    backoff that would end past the window is skipped. NIDD defaults to
     60, so an update spreads over many wakes and no wake holds the radio
     for long: whether a connection lasting a whole update counts as one
     of the carrier's four radio accesses an hour is Verizon's to answer.
