@@ -33,6 +33,7 @@ static struct {
   struct k_mutex lock;
   int requests;
   long starts[MAX_SEEN];
+  long ends[MAX_SEEN];
   char path[96];
   char auth[96];
   int shadow_requests;
@@ -45,13 +46,31 @@ static atomic_t serve_left;
 static atomic_t server_stop;
 static int listener = -1;
 
+/* Connections accepted since the last reset_seen(), those still open, and those the client left
+ * idle until the host's receive timeout closed them. */
+static atomic_t accepts;
+static atomic_t open_conns;
+static atomic_t leaks;
+#define SERVER_IDLE_TIMEOUT_S 2
+
 /* What /shadow answers: shadow_status, and with a 200 the body shadow_body, sent in two writes
  * a pause apart when shadow_split is set. */
 static atomic_t shadow_status;
 static const char *shadow_body;
 static atomic_t shadow_split;
 
+/* Lets the host finish with every connection, so a case counts only its own; a leaked one ends
+ * at the host's receive timeout. */
+static void wait_server_idle(void) {
+  for (int i = 0; i < 10 * (SERVER_IDLE_TIMEOUT_S + 2) && atomic_get(&open_conns) > 0; i++) {
+    k_msleep(100);
+  }
+}
+
 static void reset_seen(atomic_val_t limit) {
+  wait_server_idle();
+  atomic_set(&accepts, 0);
+  atomic_set(&leaks, 0);
   k_mutex_lock(&seen.lock, K_FOREVER);
   seen.requests = 0;
   seen.path[0] = '\0';
@@ -134,8 +153,8 @@ static void serve_shadow(
   }
 }
 
-/* One request per connection, as the client closes after each one. */
-static void serve(int sock) {
+/* One request; true when the connection stays open for another, as after a chunk. */
+static bool serve(int sock) {
   static char req[2048];
   size_t got = 0;
   char *head_end = NULL;
@@ -143,15 +162,18 @@ static void serve(int sock) {
   while (!head_end && got < sizeof(req) - 1) {
     ssize_t n = zsock_recv(sock, req + got, sizeof(req) - 1 - got, 0);
 
+    if (n < 0 && errno == EAGAIN && got == 0) {
+      atomic_inc(&leaks);
+    }
     if (n <= 0) {
-      return;
+      return false;
     }
     got += (size_t)n;
     req[got] = '\0';
     head_end = strstr(req, "\r\n\r\n");
   }
   if (!head_end) {
-    return;
+    return false;
   }
 
   char method[8] = "";
@@ -185,7 +207,7 @@ static void serve(int sock) {
     ssize_t n = zsock_recv(sock, req + got, sizeof(req) - 1 - got, 0);
 
     if (n <= 0) {
-      return;
+      return false;
     }
     got += (size_t)n;
     req[got] = '\0';
@@ -196,7 +218,7 @@ static void serve(int sock) {
   if (path_len >= sizeof("/shadow") - 1 &&
       strcmp(path + path_len - (sizeof("/shadow") - 1), "/shadow") == 0) {
     serve_shadow(sock, method, path, auth, body);
-    return;
+    return false;
   }
 
   char *dash;
@@ -206,6 +228,7 @@ static void serve(int sock) {
   k_mutex_lock(&seen.lock, K_FOREVER);
   if (seen.requests < MAX_SEEN) {
     seen.starts[seen.requests] = start;
+    seen.ends[seen.requests] = end;
   }
   seen.requests++;
   strcpy(seen.path, path);
@@ -219,15 +242,15 @@ static void serve(int sock) {
 
   if (strcmp(auth, "Bearer " CONFIG_PIGEON_TOKEN) != 0) {
     (void)send_all(sock, unauthorized, sizeof(unauthorized) - 1);
-    return;
+    return false;
   }
   if (start < 0 || start >= IMAGE_SIZE || end < start) {
     (void)send_all(sock, refused, sizeof(refused) - 1);
-    return;
+    return false;
   }
   if (atomic_get(&serve_left) == 0) {
     (void)send_all(sock, refused, sizeof(refused) - 1);
-    return;
+    return false;
   }
   if (atomic_get(&serve_left) > 0) {
     atomic_dec(&serve_left);
@@ -240,13 +263,12 @@ static void serve(int sock) {
   int head_len = snprintf(
       head, sizeof(head),
       "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %ld-%ld/%d\r\n"
-      "Content-Length: %ld\r\nConnection: close\r\n\r\n",
+      "Content-Length: %ld\r\n\r\n",
       start, end, IMAGE_SIZE, end - start + 1
   );
 
-  if (send_all(sock, head, (size_t)head_len) == 0) {
-    (void)send_all(sock, image + start, (size_t)(end - start + 1));
-  }
+  return send_all(sock, head, (size_t)head_len) == 0 &&
+         send_all(sock, image + start, (size_t)(end - start + 1)) == 0;
 }
 
 static void server_run(void *p1, void *p2, void *p3) {
@@ -266,8 +288,16 @@ static void server_run(void *p1, void *p2, void *p3) {
     if (sock < 0) {
       continue;
     }
-    serve(sock);
+    atomic_inc(&accepts);
+    atomic_inc(&open_conns);
+
+    struct zsock_timeval idle = {.tv_sec = SERVER_IDLE_TIMEOUT_S};
+
+    (void)zsock_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
+    while (serve(sock)) {
+    }
     zsock_close(sock);
+    atomic_dec(&open_conns);
   }
 }
 
