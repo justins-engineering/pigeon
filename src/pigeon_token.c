@@ -37,7 +37,7 @@ BUILD_ASSERT(
 );
 
 /* Zephyr's HTTP client hexdumps each request, Authorization header included, at debug level,
- * and an uploaded log is readable by every member of the pigeon. */
+ * and an uploaded log is readable by everyone with access to the pigeon. */
 #if defined(CONFIG_NET_HTTP_LOG_LEVEL)
 BUILD_ASSERT(
     CONFIG_NET_HTTP_LOG_LEVEL < LOG_LEVEL_DBG,

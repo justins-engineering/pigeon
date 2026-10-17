@@ -9,7 +9,8 @@
  * Whole log records in a ring buffer, each behind a 2-byte little-endian length, so a NIDD LOG
  * frame never starts or ends mid-record: a lost or repeated frame then loses or repeats whole
  * records, and the host decoder never meets a fragment. One producer and one consumer, as
- * ring_buf allows without a lock: each put and take commits once, at its end.
+ * ring_buf allows without a lock: each put commits once, at its end, so the consumer never sees
+ * part of a record.
  */
 
 /* Bytes in front of every record. */

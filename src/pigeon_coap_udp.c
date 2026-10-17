@@ -36,7 +36,7 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 /* A full block of the shadow GET and its options must fit one DTLS record. A native client offers
  * records of at most CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH (RFC 6066), so a block that size
- * cannot arrive; the nRF9160 modem takes about 1 KB of datagram, not yet seen above 512-byte
+ * cannot arrive; the nRF9160 modem takes about 1 KB of datagram, unproven above 512-byte
  * blocks. */
 #if !defined(CONFIG_NRF_MODEM_LIB) && defined(CONFIG_NET_SOCKETS_TLS_SET_MAX_FRAGMENT_LENGTH) && \
     defined(CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH)

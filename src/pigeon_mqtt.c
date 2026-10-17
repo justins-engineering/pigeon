@@ -1097,8 +1097,8 @@ int pigeon_shadow_report(int32_t current_version, const char *current_config) {
   /* current_config is embedded verbatim as a raw JSON object -- not a
    * string value, so it must not be quote-escaped, only trusted to already
    * be valid JSON (the caller's responsibility, see pigeon_shadow_doc's
-   * docs). The margin covers the fixed framing plus an 11-char int32, the
-   * same arithmetic pigeon_https.c uses. */
+   * docs). The margin covers the fixed framing plus an 11-char int32, as
+   * PIGEON_COAP_REPORT_BODY_MAX does. */
   static char body[PIGEON_HTTPS_CONFIG_MAX + 64];
 
   /* The cap the cached shadow below is held to, and what the retained target can carry back. */

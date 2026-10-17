@@ -33,11 +33,12 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
  * Normally the connector's own: CONFIG_PIGEON_ENDPOINT is an
  * https://host/device/pigeons/<id> base and every operation hangs a leaf off
  * it. On a CONFIG_PIGEON_CONNECTOR_MQTT, _NIDD or _COAP build this file is
- * compiled for one reason only -- the FOTA image fetch, which stays on HTTPS
- * because a megabyte-scale image has no business on an MQTT session, a NIDD
- * frame or a run of DTLS blocks and the platform already serves it
- * Range-chunked -- and there CONFIG_PIGEON_ENDPOINT names the broker, the
- * Non-IP APN or the CoAP terminator, none of which serves firmware. So those
+ * compiled for the FOTA image fetch, and on CoAP for
+ * CONFIG_PIGEON_COAP_HTTPS_SHADOW -- the fetch stays on HTTPS because a
+ * megabyte-scale image has no business on an MQTT session, a NIDD frame or a
+ * run of DTLS blocks and the platform already serves it Range-chunked -- and
+ * there CONFIG_PIGEON_ENDPOINT names the broker, the Non-IP APN or the CoAP
+ * terminator, none of which serves firmware. So those
  * builds point this at its own symbol instead, and the mismatch cannot happen
  * silently: the two are different strings with different Kconfig help.
  */
@@ -130,10 +131,9 @@ static bool pigeon_https_endpoint_parsed;
 
 #if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
 /* The connector proper: the three device-facing operations and the shadow
- * decode behind them. Compiled out when this file is built ONLY to carry the
- * FOTA download for another connector (see the endpoint note at the top),
- * where that connector defines these same hooks and the image fetch is all
- * that is wanted from here. */
+ * decode behind them. Compiled out when this file is built for another
+ * connector's FOTA download (see the endpoint note at the top), where that
+ * connector defines these same hooks. */
 static uint8_t pigeon_https_recv_buf[PIGEON_HTTPS_RECV_BUF_LEN];
 
 /* A shadow GET's response body, or a shadow report's request body. */
@@ -605,9 +605,9 @@ static enum pigeon_token_gate pigeon_https_token_gate(void) {
 
 #if defined(CONFIG_PIGEON_FOTA)
   if (gate == PIGEON_TOKEN_GATE_OPEN) {
-    /* The parse consumes its buffer, and the caller still reads the wire copy, which is larger:
-     * the decode held its text under this size, and a config that somehow is not cannot be
-     * read, so it holds the gate as an assigned one would. */
+    /* The parse consumes its buffer and the caller still reads the wire copy, so this parses a
+     * copy; a config with no NUL inside the cap cannot be read and holds the gate as an assigned
+     * one would. */
     char config[PIGEON_HTTPS_CONFIG_MAX];
     const char *nul = memchr(pigeon_https_shadow.target_config, '\0', sizeof(config));
 
@@ -735,10 +735,9 @@ static const struct http_parser_settings pigeon_https_header_cb = {
  * something absurd on its way out of the parser. */
 #if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
 /* The connector proper: the three device-facing operations and the shadow
- * decode behind them. Compiled out when this file is built ONLY to carry the
- * FOTA download for another connector (see the endpoint note at the top),
- * where that connector defines these same hooks and the image fetch is all
- * that is wanted from here. */
+ * decode behind them. Compiled out when this file is built for another
+ * connector's FOTA download (see the endpoint note at the top), where that
+ * connector defines these same hooks. */
 #define PIGEON_HTTPS_TELEMETRY_RETRY_AFTER_MAX_SEC 3600
 
 static int pigeon_transport_report_telemetry_locked(
@@ -1250,8 +1249,8 @@ int pigeon_https_shadow_get(struct pigeon_shadow_doc *out) {
 
   (void)pigeon_transport_lock(K_FOREVER);
 
-  /* Beside the DTLS socket and a kept image connection, the fallback's socket would be the third
-   * secure socket on a modem that allows three. The download reconnects at its next chunk. */
+  /* Beside the DTLS socket and a kept image connection, the fallback's socket would reach the
+   * modem's ceiling of three secure sockets. The download reconnects at its next chunk. */
   pigeon_https_fota_close();
 
   int err = pigeon_https_shadow_get_with(&pigeon_https_fallback_bufs, out, &status);

@@ -21,7 +21,7 @@
 #define PIGEON_COAP_PATH_MAX 128
 #define PIGEON_COAP_PORT_MAX 6
 /* A shadow report body: current_config verbatim plus the fixed framing and an 11-character
- * int32 (49 bytes), with the NUL. */
+ * int32 (49 bytes, rounded up to 64), with the NUL. */
 #define PIGEON_COAP_REPORT_BODY_MAX (CONFIG_PIGEON_SHADOW_CONFIG_MAX + 64)
 /* Request frame ceiling: the larger of a full telemetry body (built and
  * sized by pigeon_core.c -- see PIGEON_TELEMETRY_BODY_MAX in
@@ -76,9 +76,8 @@
 
 /*
  * Per-request extras for pigeon_coap_append_request_options() and
- * pigeon_coap_transport_exchange() below. NULL means the shape every
- * request but the log upload and the shadow GET uses: a JSON body, no
- * block-wise transfer.
+ * pigeon_coap_transport_exchange() below. NULL is what the telemetry POST
+ * passes: a JSON body, no block-wise transfer.
  */
 struct pigeon_coap_req_opts {
   /* COAP_CONTENT_FORMAT_APP_*, appended only when a payload follows. */
@@ -169,8 +168,8 @@ int pigeon_coap_register_psk(void);
  * Appends this connector's standard request options to an
  * already-initialized packet: one Uri-Path option per pigeon_coap_path
  * segment plus the leaf ("shadow"/"telemetry"/"logs"), then whatever opts
- * asks for -- Content-Format (only when a payload will follow) and Block1.
- * Appended in ascending option number, as coap_packet_append_* requires. No
+ * asks for -- Content-Format (only when a payload will follow), Block2 and
+ * Block1. Appended in ascending option number, as coap_packet_append_* requires. No
  * credential rides in the message: the PSK handshake authenticates the
  * device, and the platform maps the handshake identity (the pigeon's id) to
  * the pigeon, rejecting any request whose Uri-Path names a different one.

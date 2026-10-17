@@ -814,8 +814,8 @@ static void pigeon_ws_dispatch_frame(uint8_t *buf, size_t len) {
      * (see ws.rs), and pigeon_ws_frame was memset to 0 above, so any
      * hypothetically-missing sub-field would decode as a zeroed/empty
      * value rather than garbage -- but a partial "shadow" object from a
-     * misbehaving peer would NOT be caught here the way pigeon_https.c's
-     * top-level shadow decode catches a partial GET /shadow response.
+     * misbehaving peer would NOT be caught here the way
+     * pigeon_shadow_wire_decode() catches a partial top-level document.
      */
     struct pigeon_shadow_doc doc;
 

@@ -24,12 +24,12 @@ enum pigeon_connector_type {
 /*
  * Mirrors capsules::HttpsConfig/CoapConfig's endpoint+token fields, sourced
  * from CONFIG_PIGEON_ENDPOINT/CONFIG_PIGEON_TOKEN instead of runtime struct
- * fields: PIGEON_CONNECTOR_TYPE is already a build-time choice (only one of
- * pigeon_coap.c/pigeon_https.c is compiled in), so there is never more than
- * one live endpoint/token pair to configure. On CoAP builds the token may
- * be empty: the PSK handshake authenticates the device, and requests carry
- * no in-band token. Under CONFIG_PIGEON_TOKEN_ROTATION, CONFIG_PIGEON_TOKEN is
- * only the first-boot token; the library replaces it at the platform's
+ * fields: PIGEON_CONNECTOR_TYPE is already a build-time choice (only one
+ * connector is compiled in), so there is never more than one live
+ * endpoint/token pair to configure. On CoAP builds without CONFIG_PIGEON_FOTA
+ * the token may be empty: the PSK handshake authenticates the device, and
+ * CoAP requests carry no in-band token. Under CONFIG_PIGEON_TOKEN_ROTATION,
+ * CONFIG_PIGEON_TOKEN is only the first-boot token; the library replaces it at the platform's
  * request and keeps the current one in settings.
  */
 

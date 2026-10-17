@@ -935,7 +935,8 @@ static void pigeon_nidd_handle(const uint8_t *frame, size_t len) {
   /* The image's SHA-256 checks a chunk, and hundreds of dumps a transfer would drown the log. */
   dump = len == 0 || frame[0] != PIGEON_NIDD_FOTA_CHUNK;
 #endif
-  /* The bench's byte-for-byte evidence. Uplinks are never dumped: HELLO carries the key. */
+  /* For re-checking each downlink on the host, byte for byte. Uplinks are never dumped: HELLO
+   * carries the key. */
   if (dump) {
     LOG_HEXDUMP_DBG(frame, len, "NIDD downlink");
   }
@@ -1423,7 +1424,7 @@ int pigeon_transport_firmware_target(const char *sha256) {
 }
 
 void pigeon_transport_download_firmware_done(void) {
-  /* One a failed pull already scheduled keeps its time. */
+  /* A release already scheduled by a failed pull keeps its time. */
   (void)k_work_schedule(&pigeon_nidd_release_work, K_MSEC(CONFIG_PIGEON_NIDD_RAI_IDLE_MS));
 }
 

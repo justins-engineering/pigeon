@@ -18,9 +18,9 @@
  *
  * Take it around a connect that performs a handshake, and around any
  * module-global state a transport shares between its own callers. Do NOT
- * hold it across traffic on an already-established session: several
- * concurrent sessions are permitted, and holding it there would serialize
- * a FOTA download against shadow polling.
+ * hold it across a whole multi-request transfer: several concurrent sessions
+ * are permitted, and holding it there would serialize a FOTA download
+ * against shadow polling.
  *
  * Foreground callers pass K_FOREVER. Background ones -- anything on the
  * system workqueue, or a worker with its own retry schedule -- should pass
@@ -124,10 +124,9 @@ int pigeon_nidd_configure(void);
 size_t pigeon_json_escape(const char *in, char *out, size_t out_len);
 
 /*
- * Implemented by whichever transport module is compiled in (pigeon_https.c
- * or pigeon_coap.c -- see CMakeLists.txt's zephyr_library_sources_ifdef, only
- * one is ever built). Sends one already-built flat JSON telemetry object
- * (every pending key/value, escaped and framed by pigeon_core.c's
+ * Implemented by the connector compiled in (pigeon_https.c, pigeon_coap.c,
+ * pigeon_mqtt.c or pigeon_nidd.c). Sends one already-built flat JSON
+ * telemetry object (every pending key/value, escaped and framed by pigeon_core.c's
  * pigeon_telemetry_flush() -- at most PIGEON_TELEMETRY_BODY_MAX bytes
  * including the NUL) to the platform: POST <endpoint>/telemetry, matching
  * dovecote's report_telemetry_device (latest-value-per-key upsert of every
@@ -146,16 +145,16 @@ size_t pigeon_json_escape(const char *in, char *out, size_t out_len);
  * its own merits (400/413, which no amount of retrying will fix) from a
  * link that is merely down. The CoAP implementation zeroes it -- CoAP
  * response codes are not HTTP statuses, and nothing on that transport
- * consumes this yet.
+ * consumes it.
  */
 int pigeon_transport_report_telemetry(
     const char *body, size_t body_len, struct pigeon_http_result *res
 );
 
 /*
- * Implemented by whichever transport module is compiled in, same as
- * pigeon_transport_report_telemetry() above. POSTs a raw binary chunk of
- * accumulated Zephyr dictionary-mode log records to <endpoint>/logs,
+ * Implemented by the HTTPS, CoAP and MQTT connectors; a NIDD build drains
+ * its records through pigeon_log_take() below instead. POSTs a raw binary
+ * chunk of accumulated Zephyr dictionary-mode log records to <endpoint>/logs,
  * device-authenticated the same way. Called only from
  * pigeon_log_backend.c's flush work handler, never from application code.
  *
@@ -164,7 +163,7 @@ int pigeon_transport_report_telemetry(
  * request body, pigeon_coap.c splits it into an RFC 7959 Block1 sequence.
  *
  * Uniquely among these hooks it runs on the system workqueue rather than
- * the app's own thread, so both implementations wait for the shared
+ * the app's own thread, so every implementation waits for the shared
  * transport lock with a bound instead of K_FOREVER and return -EBUSY rather
  * than stalling every other system work item behind a sick link. The caller
  * reports -EBUSY distinctly from a failed send, and drops the batch either
@@ -209,7 +208,7 @@ size_t pigeon_log_take(uint8_t *out, size_t room);
  *
  * Returns 0 on success, or a negative errno. -EAGAIN specifically means
  * the server rate-limited this chunk (HTTP 429) and the transfer should be
- * paced, not abandoned; every other error keeps its previous meaning.
+ * paced, not abandoned.
  * Called only from pigeon_fota_apply() (pigeon_fota.c).
  *
  * On HTTPS the connection stays open after a chunk for the next one, and is

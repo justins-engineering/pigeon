@@ -472,7 +472,8 @@ static int pigeon_fota_apply_run(const struct pigeon_fota_info *info) {
 #endif
 
   /* tests/nidd_fota's fetch() and attempt() restate this loop's retry, window and charge rules,
-   * since this file cannot build on native_sim: a change here changes them too. */
+   * since this file cannot build on native_sim with the NIDD transport: a change here changes
+   * them too. */
   size_t offset = resume_from;
   bool failed = false;
   /* Both counters are CONSECUTIVE-at-one-offset, cleared by every chunk

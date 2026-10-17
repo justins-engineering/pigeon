@@ -38,9 +38,9 @@ LOG_MODULE_REGISTER(pigeon, CONFIG_PIGEON_LOG_LEVEL);
  * the idle connection between them holds nothing.
  * pigeon_ws.c shares no state with it and takes the lock only around its
  * own connect -- the one point where both modules can be handshaking at
- * once. Nothing holds it across an established session's traffic:
- * concurrent sessions are permitted, and doing so would stall polling
- * behind a long transfer for no gain.
+ * once. Nothing holds it across a whole transfer: concurrent sessions are
+ * permitted, and doing so would stall polling behind a long transfer for no
+ * gain.
  *
  * Defining it in core keeps it independent of which transports a given
  * build selects, rather than making one module's presence a prerequisite

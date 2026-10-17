@@ -21,7 +21,7 @@ size_t pigeon_cobs_encode(const uint8_t *in, size_t n, uint8_t *out) {
     }
     out[len++] = in[i];
     code++;
-    /* A full block carries no implied zero, so a zero or more data after it opens a new one. */
+    /* A full block carries no implied zero, so any byte after it opens a new block. */
     if (code == 0xff && i + 1 < n) {
       out[code_at] = code;
       code_at = len++;
