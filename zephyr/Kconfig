@@ -224,8 +224,8 @@ config PIGEON_COAP_BLOCK2_SIZE
     the largest answer the connector takes. On native sockets it must be
     below CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH (1024 by default),
     the record size the client offers, which the build checks; on the
-    nRF9160 a size above 512 builds with a warning until the bench shows
-    the modem carries it.
+    nRF9160 a size above 512 builds with a warning: the modem has not been
+    shown to carry it.
 
 endif # PIGEON_COAP_TRANSPORT_UDP
 
@@ -288,8 +288,8 @@ config PIGEON_COAP_AUTH_BACKOFF_SEC
     timeout instead, which reads as a lost link and is retried on the
     application's schedule. DTLS lets a peer drop a record that fails
     authentication without an alert, so a wrong key can look like that
-    too; which errno the nRF91 modem gives a refused handshake is not yet
-    seen on hardware.
+    too. A refused handshake starts a hold only when the socket answers
+    ECONNABORTED, which the nRF91 modem has not been shown to give.
 
 config PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC
   int "First hold-off after a credential refusal (seconds)"
@@ -640,8 +640,8 @@ config PIGEON_SHADOW_CONFIG_MAX
   help
     Cap on one decoded shadow config's raw JSON text, shared by every
     connector's shadow decode and by pigeon_shadow_report()'s body framing.
-    The default is the historical built-in value, sized for a
-    target_config of a few short app keys plus a "firmware" FOTA target.
+    The default is sized for a target_config of a few short app keys plus
+    a "firmware" FOTA target.
     Raise it when the app's target_config grows past that (a config over
     the cap is refused, not truncated).
 
@@ -652,7 +652,8 @@ config PIGEON_SHADOW_CONFIG_MAX
     Static RAM scales with it: two
     such config buffers for the decoded shadow, and on HTTPS two receive
     buffers of about 2.5x this value (PIGEON_SHADOW_DOC_MAX,
-    pigeon_shadow_wire.h); CoAP's one response buffer is the same size.
+    pigeon_shadow_wire.h); CoAP's shadow reassembly buffer is the same
+    size, and over TCP its response buffer too.
     CONFIG_PIGEON_WS users raising this should check
     CONFIG_PIGEON_WS_RX_BUF_SIZE still covers a full shadow_update frame
     (two escaped configs plus framing).
@@ -746,13 +747,14 @@ config PIGEON_NIDD_LOG_COBS
   bool "COBS"
   help
     The records with every NUL byte stuffed out, the rule every NIDD
-    frame follows. Up to 5 bytes longer a frame.
+    frame follows. It adds at most 5 bytes to a frame.
 
 config PIGEON_NIDD_LOG_RAW
   bool "Raw"
   help
     The records as they are, NULs included. Only for a carrier proven
-    to pass a NUL uplink unaltered, which Verizon's is not yet.
+    to pass a NUL uplink unaltered, which Verizon's has not been shown
+    to be.
 
 endchoice
 
@@ -892,9 +894,9 @@ config PIGEON_NIDD_FOTA_RESEND_MS
     the network released the connection 2.9 to 3.2 s after its last
     downlink, after which a reply goes to paging and may be lost. Asking
     again at 2.5 s keeps the connection up and repairs a lost reply
-    without waiting for the loop's backoff. Counted from the request's
-    send returning, so time spent opening the connection is not part of
-    it.
+    without waiting for the loop's backoff. Counted from the later of the
+    last chunk accepted and the request's send returning, so time spent
+    opening the connection is not part of it.
 
 config PIGEON_NIDD_FOTA_SENDS
   int "Requests sent for one slice before the FOTA loop retries it"
@@ -917,7 +919,7 @@ config PIGEON_FOTA_WINDOW_SEC
     0 fetches the whole image in one call. A positive value ends
     pigeon_fota_apply() with -ETIME once this long has passed since its
     first request, with the progress kept for the next call to resume.
-    The request then under way still runs out: up to
+    The request then under way still runs out: on NIDD up to
     CONFIG_PIGEON_NIDD_FOTA_SENDS sends with no reply (10 s at the
     defaults), plus any wait to open the connection for them. A retry
     backoff that would end past the window is skipped. NIDD defaults to
@@ -1082,15 +1084,11 @@ config PIGEON_FOTA_CHUNK_YIELD_MS
     Sleep this long between consecutive Range-GET chunk requests during
     pigeon_fota_apply(). 0 (the default) fetches chunks back to back,
     which on a narrow link (LTE-M) can saturate the modem's downlink so
-    thoroughly that the application's own concurrent traffic starves --
-    on an nRF9160 departure sign, the app's 30s fetch cycle failed
-    repeatedly for the whole download, when each chunk also cost a DNS
-    lookup and a handshake. A download now keeps one connection, so what
-    the yield buys is downlink airtime and pacing. A modest
-    yield (tens of ms)
-    opens periodic airtime windows for the rest of the system at a small
-    cost in total download time (chunks x yield). Tune per-fleet; the
-    right value depends on link bandwidth and how chatty the app is.
+    thoroughly that the application's own concurrent traffic starves. A
+    modest yield (tens of ms) opens periodic airtime windows for the rest
+    of the system at a small cost in total download time (chunks x
+    yield). Tune per-fleet; the right value depends on link bandwidth and
+    how chatty the app is.
 
 config PIGEON_FOTA_CHUNK_RETRIES
   int "Consecutive transient failures tolerated per chunk"
@@ -1230,9 +1228,9 @@ config PIGEON_TOKEN_ROTATION
     Once per boot, and every 24 h of uptime, pigeon_shadow_get() asks
     POST <CONFIG_PIGEON_ENDPOINT>/token whether rotation is due. When it is,
     the reply carries a new token, which is saved to this pigeon's settings
-    record "pigeon/token/<pigeon id>", read back, and then proven on the
-    same route; only that
-    proof retires the old token on the server, so a reset or a lost reply at
+    record "pigeon/token/<first 16 characters of the pigeon id>", read
+    back, and then proven on the same route; only that proof retires the
+    old token on the server, so a reset or a lost reply at
     any step leaves the device holding a token the server accepts.
     CONFIG_PIGEON_TOKEN stays required and becomes the first-boot value.
 
@@ -1746,17 +1744,18 @@ config PIGEON_TOKEN
     than committing a real token here. Under CONFIG_PIGEON_TOKEN_ROTATION
     this is the first-boot value: the device then uses whatever token it
     last rotated to, kept in settings, and falls back to this one only when
-    that record is empty, belongs to another endpoint, or holds a token
+    that record is empty, belongs to another pigeon, or holds a token
     that expires before this one does. Read by the HTTPS connector (the
     Authorization header) and by CONFIG_PIGEON_MQTT_AUTH_CERT (the CONNECT
     password). A NIDD build reads it only for CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS,
     whose image fetch is an HTTPS request over the IP PDN. The connectors that
     authenticate through a PSK handshake instead -- CoAP, and
     CONFIG_PIGEON_MQTT_AUTH_PSK -- read it only for CONFIG_PIGEON_FOTA's
-    image fetch: the platform maps the handshake identity to the pigeon and
-    holds the token server-side, so without FOTA those builds may leave it
-    empty. With FOTA it is the token the platform holds for this pigeon,
-    the same one the terminator presents on the device's behalf.
+    image fetch and CONFIG_PIGEON_COAP_HTTPS_SHADOW: the platform maps the
+    handshake identity to the pigeon and holds the token server-side, so
+    without FOTA those builds may leave it empty. With FOTA it is the token
+    the platform holds for this pigeon, the same one the terminator
+    presents on the device's behalf.
 
 config PIGEON_TELEMETRY_MAX_KEYS
   int "Max distinct telemetry keys pending between flushes"
