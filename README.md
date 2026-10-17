@@ -12,9 +12,9 @@ repo.
 
 ## Status
 
-Four connectors are implemented: HTTPS, CoAP (over DTLS/UDP or over
-TLS/TCP) and MQTT, which run against the live platform, and NIDD, the
-carrier's Non-IP Data Delivery over NB-IoT. Around the
+Four connectors are implemented and run against the live platform: HTTPS,
+CoAP (over DTLS/UDP or over TLS/TCP), MQTT, and NIDD, the carrier's Non-IP
+Data Delivery over NB-IoT. Around the
 transports the module provides shadow sync, batched telemetry,
 device-authenticated firmware updates with download resume and a
 per-target attempt budget, remote dictionary-log upload, watchdog and
@@ -112,7 +112,7 @@ the frame NUL-free; `CONFIG_PIGEON_NIDD_LOG_RAW` (byte `r`) is for a
 carrier proven to pass NULs uplink. It needs `CONFIG_LOG_MODE_DEFERRED`.
 
 With `CONFIG_PIGEON_FOTA`, the image comes down in frames by default
-(`CONFIG_PIGEON_FOTA_TRANSPORT_NIDD`; `_HTTPS` keeps the old fetch over an
+(`CONFIG_PIGEON_FOTA_TRANSPORT_NIDD`; `_HTTPS` fetches over HTTPS on an
 IP context). The device asks with `FOTA_REQ` and the platform answers in
 that uplink's tail with up to `CONFIG_PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST`
 (default 1, at most 4) `FOTA_CHUNK` frames of 1280 bytes, COBS-encoded
@@ -383,9 +383,9 @@ ones worth knowing before reading it:
   `CONFIG_PIGEON_WS` (a persistent push channel alongside HTTPS),
   `CONFIG_PIGEON_TELEMETRY_BATCH`, `CONFIG_PIGEON_FOTA` (with
   `_RESUME`, `default y` wherever a settings backend exists,
-  `_ATTEMPT_BUDGET` and `_WINDOW_SEC`), `CONFIG_PIGEON_LOG_UPLOAD`,
-  `CONFIG_PIGEON_WATCHDOG`, `CONFIG_PIGEON_REBOOT_ON_FATAL`,
-  `CONFIG_PIGEON_SHELL`.
+  `_ATTEMPT_BUDGET` and `_WINDOW_SEC`, 60 s on NIDD and 0 elsewhere),
+  `CONFIG_PIGEON_LOG_UPLOAD`, `CONFIG_PIGEON_WATCHDOG`,
+  `CONFIG_PIGEON_REBOOT_ON_FATAL`, `CONFIG_PIGEON_SHELL`.
 - `CONFIG_PIGEON_LOG_LEVEL` — 0 (none) to 4 (debug), default 3.
 
 ## License
