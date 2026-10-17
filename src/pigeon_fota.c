@@ -117,7 +117,7 @@ static void pigeon_fota_ncs_abort(bool discard_progress) {
  * slot1_partition (mcuboot_secondary under the partition manager), whatever the build.
  * flash_img_get_upload_slot() answers slot0_partition on a TF-M non-secure build, whose code
  * partition is the nested slot0_ns_partition, and the non-secure flash driver hands a read below
- * that image to TF-M, which refuses it with -EINVAL.
+ * that image to TF-M, which allows only slot0's MCUboot header and answers -EINVAL past it.
  */
 static int pigeon_fota_upload_area_open(const struct flash_area **fa) {
 #if defined(CONFIG_PIGEON_FOTA_NCS)
