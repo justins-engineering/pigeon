@@ -5,8 +5,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Same arrangement as tests/fota_resume: the module supplies pigeon.h and the
 # pigeon log module, while the source under test is compiled straight into
 # the test app, because CONFIG_PIGEON_FOTA (and so this feature's own
-# Kconfig) can never be enabled on native_sim -- there is no MCUboot for it
-# to depend on.
+# Kconfig) can never be enabled on a plain native_sim build -- there is no
+# MCUboot for it to depend on.
 list(APPEND ZEPHYR_EXTRA_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})

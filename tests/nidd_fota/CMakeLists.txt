@@ -20,7 +20,7 @@ target_sources(app PRIVATE
 target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 
 # As tests/fota_attempts: the gate itself, with the budget a NIDD build ships, reaches the app
-# target alone, since CONFIG_PIGEON_FOTA cannot be enabled on native_sim.
+# target alone, since a NIDD build's CONFIG_PIGEON_FOTA needs the nRF91 modem.
 target_compile_definitions(app PRIVATE
   CONFIG_PIGEON_FOTA_ATTEMPT_BUDGET=1
   CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION=3

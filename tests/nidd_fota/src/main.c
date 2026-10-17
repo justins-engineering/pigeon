@@ -404,10 +404,10 @@ ZTEST(nidd_fota, test_done_mid_image_keeps_the_radio) {
 #define RESEND_MS 2500
 #define SENDS 4
 #define LOOP_RETRIES 3
-/* F0: uplink to chunk 2.12 s median; chunks of one reply 0.8 s apart. */
+/* Measured: uplink to chunk 2.12 s median; chunks of one reply 0.8 s apart. */
 #define RTT_MS 2123
 #define GAP_MS 800
-/* F0: the network releases the connection 2.9 s after its last downlink. */
+/* Measured: the network releases the connection 2.9 s after its last downlink. */
 #define RELEASE_MS 2900
 
 static uint8_t img[IMG_SIZE];
@@ -844,7 +844,7 @@ ZTEST(nidd_fota_transfer, test_window_stops_asking_in_time_for_the_release) {
   uint32_t offset = 0;
   int windows = 1;
 
-  /* Mode b: 60 s of requests a wake, the last request's wait on top, progress kept. */
+  /* 60 s of requests a wake, the last request's wait on top, progress kept. */
   net.lose = lose_every_fifth;
   zassert_equal(fetch(&offset, CHUNK, 60), -ETIME);
   zassert_true(last_pull_start < 60000, "no request starts past the window");

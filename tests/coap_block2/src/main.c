@@ -139,7 +139,7 @@ static size_t make_doc(char *out, size_t size, int32_t version, const char *conf
 }
 
 /* The departure board's shadow once a firmware target is assigned: the sign's own keys in the
- * shape of its provisioning copy (a 257-byte config against 258 measured for sign 414), then the
+ * shape of its provisioning copy (a 257-byte config, the size of a field sign's), then the
  * firmware object with a full sha256 and the re-push counter. Synthetic values, real shape. */
 static const char board_config[] =
     "{\"stop_id\":\"414\",\"displays\":[{\"r\":\"B7\",\"d\":\"N\",\"p\":0},"
@@ -238,7 +238,7 @@ static int ignore_block2(int call, struct pigeon_coap_rsp *rsp) {
   return 0;
 }
 
-/* A server that does not speak Block2 answers whole, as before this client asked. */
+/* A server that does not speak Block2 answers whole. */
 ZTEST(coap_block2, test_a_server_ignoring_block2_still_serves_the_whole_shadow) {
   struct pigeon_shadow_doc out;
 

@@ -4,10 +4,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # The module is pulled in for pigeon.h's include path, the always-defined
 # CONFIG_PIGEON_* Kconfig symbols, and pigeon_core.c's log module -- but the
-# source under test is compiled directly into the app below: on native_sim
-# CONFIG_PIGEON_FOTA (and so CONFIG_PIGEON_FOTA_RESUME) can never be enabled
-# (no MCUboot), which is exactly why the resume/reconcile logic lives in its
-# own MCUboot-free translation unit.
+# source under test is compiled directly into the app below: a plain
+# native_sim build cannot enable CONFIG_PIGEON_FOTA (and so
+# CONFIG_PIGEON_FOTA_RESUME): it has no MCUboot, which is exactly why the
+# resume/reconcile logic lives in its own MCUboot-free translation unit.
 list(APPEND ZEPHYR_EXTRA_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
