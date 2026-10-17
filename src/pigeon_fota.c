@@ -816,7 +816,11 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
 
   int err = pigeon_fota_apply_run(info);
 
+#if !defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
+  /* Here, after every exit of the run, window end included, so no kept connection outlives a
+   * call. A NIDD pull calls it after its loop instead, where releasing the radio belongs. */
   pigeon_transport_download_firmware_done();
+#endif
   atomic_set(&pigeon_fota_downloading, 0);
 
   return err;

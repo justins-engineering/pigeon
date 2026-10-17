@@ -212,8 +212,8 @@ size_t pigeon_log_take(uint8_t *out, size_t room);
  * paced, not abandoned; every other error keeps its previous meaning.
  * Called only from pigeon_fota_apply() (pigeon_fota.c).
  *
- * The connection stays open after a chunk for the next one, and is opened
- * again, resuming at the requested offset, when the server has closed it.
+ * On HTTPS the connection stays open after a chunk for the next one, and is
+ * opened again, resuming at the requested offset, when the server has closed it.
  */
 int pigeon_transport_download_firmware(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
