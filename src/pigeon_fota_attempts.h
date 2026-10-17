@@ -65,11 +65,12 @@ enum pigeon_fota_attempt_decision {
   /* Proceed; the stored record already describes this target. */
   PIGEON_FOTA_ATTEMPT_ALLOW,
   /* Proceed, and rewrite the record with a zero count: either nothing was
-   * recorded, the target names a different version, or the operator
-   * re-asserted this one with a new shadow write. */
+   * recorded, the target names a different version, or it arrived under
+   * another shadow target_version, which moves only when target_config
+   * changes. */
   PIGEON_FOTA_ATTEMPT_ALLOW_RESET,
   /* The budget for this exact (version, shadow_target_version) pair is
-   * spent. A new version or another shadow write reopens it. */
+   * spent. A new version or another shadow target_version reopens it. */
   PIGEON_FOTA_ATTEMPT_REFUSE,
 };
 

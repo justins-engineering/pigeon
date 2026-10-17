@@ -175,14 +175,14 @@ bool pigeon_fota_attempt_allowed(
     case PIGEON_FOTA_ATTEMPT_ALLOW_RESET:
       /* Record the intent now, before the attempt is charged against it, so
        * a crash between here and the first chunk still leaves the budget
-       * attributable to this shadow write rather than the previous one. */
+       * attributable to this target_version rather than the previous one. */
       (void)pigeon_fota_attempts_store(info->version, shadow_target_version, 0);
       return true;
 
     case PIGEON_FOTA_ATTEMPT_REFUSE:
       LOG_WRN(
-          "FOTA: %u attempts already spent on this firmware target; waiting for a new shadow "
-          "write or a different version before trying again",
+          "FOTA: %u attempts already spent on this firmware target; not trying again until "
+          "the shadow's target_config changes",
           rec.count
       );
       return false;

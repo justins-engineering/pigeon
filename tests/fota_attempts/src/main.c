@@ -5,7 +5,7 @@
  * The behavior worth pinning down here is not "does it count" but "can it
  * ever stop counting down forever": a budget with no way back turns a few
  * unlucky timeouts into a firmware version the device refuses permanently.
- * So the cases below lean on the recovery paths -- a new shadow write
+ * So the cases below lean on the recovery paths -- a new target_version
  * naming the same version, a version change, a cleared record -- at least
  * as hard as on the refusal itself.
  *
@@ -15,6 +15,8 @@
  *   ./build_fota_attempts/zephyr/zephyr.exe
  */
 #include <string.h>
+#include <zephyr/logging/log_backend.h>
+#include <zephyr/logging/log_output.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/ztest.h>
 
@@ -87,7 +89,7 @@ ZTEST(fota_attempt_decision, test_exhausted_budget_refuses) {
 ZTEST(fota_attempt_decision, test_operator_re_push_reopens_an_exhausted_budget) {
   /* The finding this module exists for: an exhausted version must be
    * recoverable without inventing a new version string for unchanged
-   * bytes. A later shadow write is that signal. */
+   * bytes. A later target_version is that signal. */
   struct pigeon_fota_attempt_record rec = rec_of(V_A, 7, MAX);
 
   zassert_equal(
@@ -184,7 +186,7 @@ ZTEST(fota_attempt_record, test_charge_increments_and_keeps_operator_intent) {
   zassert_equal(rec.count, 1);
   zassert_equal(
       rec.shadow_target_version, 42,
-      "charging an attempt must not forget which shadow write authorized it"
+      "charging an attempt must not forget which target_version authorized it"
   );
 
   zassert_equal(pigeon_fota_attempts_charge(V_A), 0);
@@ -219,7 +221,7 @@ ZTEST(fota_attempt_record, test_charge_saturates_instead_of_wrapping) {
 ZTEST(fota_attempt_record, test_gate_spends_then_refuses_then_recovers) {
   /* The whole lifecycle an operator would see, through the real API and
    * real NVS: a target is attempted its budget's worth of times, starts
-   * being refused, and comes back after the next shadow write. */
+   * being refused, and comes back at the next target_version. */
   struct pigeon_fota_info info = info_of(V_A);
 
   for (int attempt = 0; attempt < CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION; attempt++) {
@@ -233,7 +235,7 @@ ZTEST(fota_attempt_record, test_gate_spends_then_refuses_then_recovers) {
   zassert_false(pigeon_fota_attempt_allowed(&info, 7), "and stay out while nothing changes");
 
   zassert_true(
-      pigeon_fota_attempt_allowed(&info, 8), "a new shadow write must reopen the budget"
+      pigeon_fota_attempt_allowed(&info, 8), "a new target_version must reopen the budget"
   );
 
   /* The reopen is not a one-shot: the gate rewrote the record, so the full
@@ -243,6 +245,60 @@ ZTEST(fota_attempt_record, test_gate_spends_then_refuses_then_recovers) {
   zassert_equal(pigeon_fota_attempts_load(&rec), 0);
   zassert_equal(rec.count, 0);
   zassert_equal(rec.shadow_target_version, 8);
+}
+
+/* Keeps the text of every log line since the last reset, so a test can read what an operator
+ * would. Immediate mode runs a backend in the logging call itself. */
+static char logged[512];
+static size_t logged_len;
+
+static int logged_out(uint8_t *data, size_t len, void *ctx) {
+  ARG_UNUSED(ctx);
+  size_t room = sizeof(logged) - 1 - logged_len;
+  size_t n = len < room ? len : room;
+
+  memcpy(&logged[logged_len], data, n);
+  logged_len += n;
+  logged[logged_len] = '\0';
+  return (int)len;
+}
+
+static uint8_t logged_buf[64];
+LOG_OUTPUT_DEFINE(logged_output, logged_out, logged_buf, sizeof(logged_buf));
+
+static void logged_process(const struct log_backend *const backend, union log_msg_generic *msg) {
+  ARG_UNUSED(backend);
+  log_output_msg_process(&logged_output, &msg->log, 0);
+}
+
+/* ztest panics the log at the end of every run, and a backend without this is a null call. */
+static void logged_panic(const struct log_backend *const backend) { ARG_UNUSED(backend); }
+
+static const struct log_backend_api logged_api = {
+    .process = logged_process,
+    .panic = logged_panic,
+};
+LOG_BACKEND_DEFINE(logged_backend, logged_api, true);
+
+ZTEST(fota_attempt_record, test_refusal_log_names_what_reopens) {
+  /* The refusal line is the operator's only instruction, and a byte-identical shadow write
+   * leaves target_version where it was, so the line must name a change, not a write. */
+  struct pigeon_fota_info info = info_of(V_A);
+
+  for (int attempt = 0; attempt < CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION; attempt++) {
+    zassert_true(pigeon_fota_attempt_allowed(&info, 7));
+    zassert_equal(pigeon_fota_attempts_charge(info.version), 0);
+  }
+
+  logged_len = 0;
+  logged[0] = '\0';
+  zassert_false(pigeon_fota_attempt_allowed(&info, 7));
+  TC_PRINT("logged: %s\n", logged);
+  zassert_not_null(strstr(logged, "attempts already spent"), "the refusal must be logged");
+  zassert_is_null(strstr(logged, "shadow write"), "a write does not reopen the budget");
+  zassert_not_null(
+      strstr(logged, "target_config changes"), "the line must name what reopens the budget"
+  );
 }
 
 ZTEST(fota_attempt_record, test_gate_recovers_on_a_new_version_too) {
