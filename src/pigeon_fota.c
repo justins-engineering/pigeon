@@ -112,18 +112,32 @@ static void pigeon_fota_ncs_abort(bool discard_progress) {
 #endif
 #endif /* CONFIG_PIGEON_FOTA_NCS */
 
+/*
+ * Opens the slot the active backend writes. NCS's dfu_target_mcuboot writes image 0's secondary,
+ * slot1_partition (mcuboot_secondary under the partition manager), whatever the build.
+ * flash_img_get_upload_slot() answers slot0_partition on a TF-M non-secure build, whose code
+ * partition is the nested slot0_ns_partition, and the non-secure flash driver hands a read below
+ * that image to TF-M, which refuses it with -EINVAL.
+ */
+static int pigeon_fota_upload_area_open(const struct flash_area **fa) {
+#if defined(CONFIG_PIGEON_FOTA_NCS)
+  return flash_area_open(PARTITION_ID(slot1_partition), fa);
+#else
+  return flash_area_open(flash_img_get_upload_slot(), fa);
+#endif
+}
+
 #if defined(CONFIG_PIGEON_FOTA_RESUME)
 /*
  * Rebuilds the streaming sha256 over the first `len` bytes already flushed
  * into the upload slot by a previous attempt, so a resumed download's final
  * digest covers the whole image without ever serializing crypto state.
- * Reads through the same flash_area the geometry check uses (and that both
- * write backends ultimately target), reusing the network chunk buffer --
- * no extra RAM.
+ * Reads through the slot the backend writes, reusing the network chunk
+ * buffer -- no extra RAM.
  */
 static int pigeon_fota_rehash_flashed(psa_hash_operation_t *hash_op, size_t len) {
   const struct flash_area *fa;
-  int err = flash_area_open(flash_img_get_upload_slot(), &fa);
+  int err = pigeon_fota_upload_area_open(&fa);
 
   if (err) {
     LOG_ERR("FOTA resume: flash_area_open for re-hash failed: %d", err);
@@ -207,17 +221,10 @@ bool pigeon_fota_update_available(const struct pigeon_fota_info *info) {
  * defense-in-depth: querying the slot geometry a second way (flash_area
  * directly, not either backend's own internal size table) means a bug in
  * one path doesn't silently defeat the other.
- *
- * flash_img_get_upload_slot() (upstream zephyr/dfu/flash_img.h) is the same
- * area-id resolution either backend ultimately targets -- it already
- * accounts for the slot0-vs-slot1/TF-M-_ns-2-image cases a hardcoded
- * partition label wouldn't, and is available unconditionally since
- * flash_img.c is always compiled whenever IMG_MANAGER is on (a dependency
- * both backends already share via CONFIG_PIGEON_FOTA's Kconfig).
  */
 static int pigeon_fota_check_geometry(const struct pigeon_fota_info *info) {
   const struct flash_area *secondary_fa;
-  int err = flash_area_open(flash_img_get_upload_slot(), &secondary_fa);
+  int err = pigeon_fota_upload_area_open(&secondary_fa);
 
   if (err) {
     LOG_ERR("FOTA: flash_area_open(upload slot) failed: %d", err);
