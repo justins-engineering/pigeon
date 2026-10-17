@@ -10,8 +10,18 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/ztest.h>
 
+#if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
 #include "pigeon_coap_internal.h"
 #include "pigeon_shadow_wire.h"
+#endif
+
+/* tests/https_fota builds this file against the HTTPS connector: the image cases hold there too,
+ * since the kept connection lives in pigeon_https.c whichever connector carries the shadow. */
+#if defined(CONFIG_PIGEON_CONNECTOR_COAP)
+#define FOTA_SUITE coap_fota
+#else
+#define FOTA_SUITE https_fota
+#endif
 
 /* Made up. The firmware host here is TLS-PSK so the suite needs no certificate; the CoAP
  * connector's own PSK sits at another tag, as it must on a device. */
@@ -382,6 +392,7 @@ static void *setup(void) {
       NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT
   );
 
+#if defined(CONFIG_PIGEON_CONNECTOR_COAP)
   struct pigeon_config config = {
       .device_id = "test",
       .connector =
@@ -394,6 +405,12 @@ static void *setup(void) {
                   },
           },
   };
+#else
+  struct pigeon_config config = {
+      .device_id = "test",
+      .connector = {.type = PIGEON_CONNECTOR_HTTPS},
+  };
+#endif
 
   zassert_ok(pigeon_init(&config));
 
@@ -407,7 +424,7 @@ static void teardown(void *fixture) {
   zsock_close(listener);
 }
 
-ZTEST_SUITE(coap_fota, NULL, setup, NULL, NULL, teardown);
+ZTEST_SUITE(FOTA_SUITE, NULL, setup, NULL, NULL, teardown);
 
 static struct pigeon_fota_info target(const char *version) {
   struct pigeon_fota_info info = {.size = IMAGE_SIZE};
@@ -434,7 +451,7 @@ static void assert_slot_holds_image(void) {
 
 /* The shadow names the image over CoAP; the image itself comes from the HTTPS host, chunk by
  * chunk, with the pigeon's bearer token. */
-ZTEST(coap_fota, test_image_comes_over_https_with_the_token) {
+ZTEST(FOTA_SUITE, test_image_comes_over_https_with_the_token) {
   struct pigeon_fota_info info = target("1.1.0");
 
   reset_seen(-1);
@@ -452,7 +469,7 @@ ZTEST(coap_fota, test_image_comes_over_https_with_the_token) {
 }
 
 /* Every chunk of a download rides one connection, each asking for its own range. */
-ZTEST(coap_fota, test_image_comes_over_one_connection) {
+ZTEST(FOTA_SUITE, test_image_comes_over_one_connection) {
   struct pigeon_fota_info info = target("1.4.0");
 
   reset_seen(-1);
@@ -494,18 +511,18 @@ static void assert_close_resumes(const char *version, bool announced) {
   assert_slot_holds_image();
 }
 
-ZTEST(coap_fota, test_announced_close_reconnects_and_resumes) {
+ZTEST(FOTA_SUITE, test_announced_close_reconnects_and_resumes) {
   assert_close_resumes("1.5.0", true);
 }
 
-ZTEST(coap_fota, test_silent_close_reconnects_and_resumes) {
+ZTEST(FOTA_SUITE, test_silent_close_reconnects_and_resumes) {
   assert_close_resumes("1.5.1", false);
 }
 
 /* A connection lost partway through a chunk's body is a real failure, not an idle close: it spends
  * a chunk retry (none here, so the call ends) rather than being redone, and the next call resumes
  * from what reached flash. */
-ZTEST(coap_fota, test_close_mid_body_spends_a_retry_and_resumes) {
+ZTEST(FOTA_SUITE, test_close_mid_body_spends_a_retry_and_resumes) {
   struct pigeon_fota_info info = target("1.8.0");
 
   reset_seen(-1);
@@ -528,7 +545,7 @@ ZTEST(coap_fota, test_close_mid_body_spends_a_retry_and_resumes) {
 
 /* No connection outlives a download, whether it succeeded, was refused, or failed after a chunk
  * that left the connection open. A leaked one would sit idle until the host's timeout. */
-ZTEST(coap_fota, test_socket_closed_after_apply) {
+ZTEST(FOTA_SUITE, test_socket_closed_after_apply) {
   struct pigeon_fota_info info = target("1.6.0");
 
   reset_seen(-1);
@@ -553,7 +570,7 @@ ZTEST(coap_fota, test_socket_closed_after_apply) {
 }
 
 /* A transfer cut off mid-image continues from what reached flash, not from byte 0. */
-ZTEST(coap_fota, test_interrupted_image_resumes_where_flash_stopped) {
+ZTEST(FOTA_SUITE, test_interrupted_image_resumes_where_flash_stopped) {
   struct pigeon_fota_info info = target("1.2.0");
 
   reset_seen(2);
@@ -571,7 +588,7 @@ ZTEST(coap_fota, test_interrupted_image_resumes_where_flash_stopped) {
 
 /* A start from byte 0 spends an attempt, a continuation that advances spends none, one that
  * stands still spends one, and a new shadow write reopens the budget. */
-ZTEST(coap_fota, test_budget_charges_fresh_and_stalled_attempts) {
+ZTEST(FOTA_SUITE, test_budget_charges_fresh_and_stalled_attempts) {
   struct pigeon_fota_info info = target("1.3.0");
 
   zassert_true(pigeon_fota_attempt_allowed(&info, 7));
@@ -591,6 +608,7 @@ ZTEST(coap_fota, test_budget_charges_fresh_and_stalled_attempts) {
   zassert_true(pigeon_fota_attempt_allowed(&info, 8), "a new shadow write reopens it");
 }
 
+#if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
 /* A shadow as dovecote sends it: both configs JSON text inside JSON strings, so escaped. */
 static const char shadow_json[] =
     "{\"target_version\":7,\"current_version\":6,"
@@ -610,7 +628,7 @@ static void serve_shadow_json(int status, const char *body) {
 /* The fallback GET presents the token, decodes with the CoAP GET's decode and hands out configs
  * from the CoAP GET's own wire struct. The CoAP GET itself is not driven here, so a body only its
  * reassembly would treat differently goes unseen. */
-ZTEST(coap_fota, test_https_shadow_decodes_as_the_coap_get_does) {
+ZTEST(FOTA_SUITE, test_https_shadow_decodes_as_the_coap_get_does) {
   struct pigeon_shadow_doc doc;
 
   serve_shadow_json(200, shadow_json);
@@ -641,7 +659,7 @@ ZTEST(coap_fota, test_https_shadow_decodes_as_the_coap_get_does) {
 }
 
 /* The ack is the HTTPS connector's report, with the token. */
-ZTEST(coap_fota, test_https_shadow_report_sends_the_body_with_the_token) {
+ZTEST(FOTA_SUITE, test_https_shadow_report_sends_the_body_with_the_token) {
   serve_shadow_json(200, shadow_json);
   zassert_ok(pigeon_https_shadow_report(7, "{\"log\":\"inf\"}"));
 
@@ -655,7 +673,7 @@ ZTEST(coap_fota, test_https_shadow_report_sends_the_body_with_the_token) {
 }
 
 /* A body that arrives in two reads is decoded whole, not as its last fragment. */
-ZTEST(coap_fota, test_https_shadow_in_two_reads_decodes_whole) {
+ZTEST(FOTA_SUITE, test_https_shadow_in_two_reads_decodes_whole) {
   struct pigeon_shadow_doc doc;
 
   serve_shadow_json(200, shadow_json);
@@ -668,7 +686,7 @@ ZTEST(coap_fota, test_https_shadow_in_two_reads_decodes_whole) {
 }
 
 /* A body past the buffer is refused, even one whose cut prefix would decode. */
-ZTEST(coap_fota, test_https_shadow_over_the_buffer_is_refused_not_cut) {
+ZTEST(FOTA_SUITE, test_https_shadow_over_the_buffer_is_refused_not_cut) {
   static char padded[PIGEON_SHADOW_DOC_MAX + 64];
   struct pigeon_shadow_doc doc;
 
@@ -687,7 +705,7 @@ ZTEST(coap_fota, test_https_shadow_over_the_buffer_is_refused_not_cut) {
 }
 
 /* A body that fills the buffer exactly is the whole document, which the CoAP GET decodes too. */
-ZTEST(coap_fota, test_https_shadow_filling_the_buffer_decodes) {
+ZTEST(FOTA_SUITE, test_https_shadow_filling_the_buffer_decodes) {
   static char padded[PIGEON_SHADOW_DOC_MAX + 1];
   struct pigeon_shadow_doc doc;
 
@@ -716,7 +734,7 @@ static int report_answered(int status) {
 }
 
 /* A refused token reads as the CoAP connector's refusal; any other status is -EIO. */
-ZTEST(coap_fota, test_https_shadow_refusals_map_to_eacces) {
+ZTEST(FOTA_SUITE, test_https_shadow_refusals_map_to_eacces) {
   zassert_equal(get_answered(401), -EACCES);
   zassert_equal(report_answered(401), -EACCES);
   zassert_equal(get_answered(403), -EACCES);
@@ -726,7 +744,7 @@ ZTEST(coap_fota, test_https_shadow_refusals_map_to_eacces) {
 }
 
 /* A report no later GET could decode is refused before it is sent. */
-ZTEST(coap_fota, test_https_shadow_report_over_the_cap_sends_nothing) {
+ZTEST(FOTA_SUITE, test_https_shadow_report_over_the_cap_sends_nothing) {
   static char config[CONFIG_PIGEON_SHADOW_CONFIG_MAX + 8];
 
   memset(config, 'a', sizeof(config) - 1);
@@ -757,7 +775,7 @@ static void apply_entry(void *p1, void *p2, void *p3) {
 /* A shadow fallback during a download closes the kept image connection rather than open a third
  * secure socket beside it, and the download reconnects at its next chunk. The host pauses after
  * the first chunk so the fallback asks while the download is under way. */
-ZTEST(coap_fota, test_fallback_during_download_closes_the_image_connection) {
+ZTEST(FOTA_SUITE, test_fallback_during_download_closes_the_image_connection) {
   struct pigeon_shadow_doc doc;
 
   serve_shadow_json(200, shadow_json);
@@ -792,3 +810,4 @@ ZTEST(coap_fota, test_fallback_during_download_closes_the_image_connection) {
   k_mutex_unlock(&seen.lock);
   assert_slot_holds_image();
 }
+#endif /* CONFIG_PIGEON_COAP_HTTPS_SHADOW */
