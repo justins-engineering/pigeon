@@ -33,14 +33,14 @@ zephyr_library_sources_ifdef(CONFIG_PIGEON_COAP_TRANSPORT_TCP src/pigeon_coap_tc
 zephyr_library_sources_ifdef(CONFIG_PIGEON_COAP_TRANSPORT_UDP src/pigeon_coap_udp.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_COAP_TRANSPORT_UDP src/pigeon_coap_udp_match.c)
 # pigeon_https.c is two things: the HTTPS connector, and the FOTA image
-# fetch. A firmware image stays on HTTPS whatever the connector is (it runs to
-# megabytes and the device route already serves it Range-chunked), so an
-# MQTT, NIDD or CoAP build with FOTA compiles this file for its second half
-# only -- the connector hooks inside it are #ifdef'd out there, since the
-# other connector defines those same symbols.
+# fetch. A firmware image stays on HTTPS on the MQTT and CoAP connectors (it
+# runs to megabytes and the device route already serves it Range-chunked), and
+# so may a NIDD build, so those compile this file for its second half only --
+# the connector hooks inside it are #ifdef'd out there, since the other
+# connector defines those same symbols. A NIDD build pulling in frames defines
+# the fetch itself, in pigeon_nidd.c.
 if(CONFIG_PIGEON_CONNECTOR_HTTPS OR (CONFIG_PIGEON_CONNECTOR_MQTT AND CONFIG_PIGEON_FOTA) OR
-   (CONFIG_PIGEON_CONNECTOR_NIDD AND CONFIG_PIGEON_FOTA) OR
-   (CONFIG_PIGEON_CONNECTOR_COAP AND CONFIG_PIGEON_FOTA))
+   (CONFIG_PIGEON_CONNECTOR_COAP AND CONFIG_PIGEON_FOTA) OR CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS)
   zephyr_library_sources(src/pigeon_https.c)
 endif()
 # The shadow document every connector but NIDD receives as JSON.
@@ -59,6 +59,13 @@ if(CONFIG_PIGEON_CONNECTOR_COAP OR CONFIG_PIGEON_CONNECTOR_MQTT)
   zephyr_library_sources(src/pigeon_psk.c)
 endif()
 zephyr_library_sources_ifdef(CONFIG_PIGEON_LOG_UPLOAD      src/pigeon_log_backend.c)
+if(CONFIG_PIGEON_LOG_UPLOAD AND CONFIG_PIGEON_CONNECTOR_NIDD)
+  zephyr_library_sources(src/pigeon_log_records.c)
+endif()
+if(CONFIG_PIGEON_CONNECTOR_NIDD AND (CONFIG_PIGEON_LOG_UPLOAD OR CONFIG_PIGEON_FOTA_TRANSPORT_NIDD))
+  zephyr_library_sources(src/pigeon_cobs.c)
+endif()
+zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD src/pigeon_nidd_fota.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA            src/pigeon_fota.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_TELEMETRY_BATCH src/pigeon_telemetry_batch.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA_RESUME     src/pigeon_fota_resume.c)

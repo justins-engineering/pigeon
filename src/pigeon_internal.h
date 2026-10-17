@@ -172,12 +172,29 @@ int pigeon_transport_report_telemetry(
  */
 int pigeon_transport_upload_logs(const uint8_t *data, size_t len);
 
+#if defined(CONFIG_PIGEON_CONNECTOR_NIDD) && defined(CONFIG_PIGEON_LOG_UPLOAD)
+/*
+ * The most record bytes one NIDD LOG frame carries: the type byte, an 11-byte send sequence, the
+ * encoding byte and COBS's worst case of these (1255 + 4 + 1) make the modem's 1273. A record
+ * larger than this is dropped and counted.
+ */
+#define PIGEON_NIDD_LOG_RECORDS_MAX 1255
+
+/*
+ * Implemented by pigeon_log_backend.c on a NIDD build, which uploads nothing itself: moves whole
+ * dictionary records, oldest first, into out until the next would not fit in room, and logs what
+ * the full ring dropped since the last call. Returns the bytes written. Called only from
+ * pigeon_nidd.c, under its lock, so there is one consumer.
+ */
+size_t pigeon_log_take(uint8_t *out, size_t room);
+#endif
+
 #if defined(CONFIG_PIGEON_FOTA)
 /*
- * Implemented only by pigeon_https.c: the image comes over HTTPS whichever
- * connector carries the shadow (HTTPS, MQTT, CoAP, or NIDD with a dedicated
- * CID). Issues
- * a device-authed HTTP Range GET against <endpoint>/firmware for
+ * Implemented by pigeon_https.c, or by pigeon_nidd.c under
+ * CONFIG_PIGEON_FOTA_TRANSPORT_NIDD (see the note after this one). On HTTPS,
+ * whichever connector carries the shadow (HTTPS, MQTT, CoAP, or NIDD over its
+ * IP PDN), it issues a device-authed HTTP Range GET against <endpoint>/firmware for
  * [offset, offset+buf_len) and copies whatever body bytes come back into
  * buf. *out_len is set to the number of bytes actually written to buf
  * (may be less than buf_len, e.g. on the final chunk). *out_total is set
@@ -203,10 +220,24 @@ int pigeon_transport_download_firmware(
     struct pigeon_http_result *res
 );
 
+#if defined(CONFIG_PIGEON_FOTA_TRANSPORT_NIDD)
 /*
- * Ends a download: closes the connection pigeon_transport_download_firmware() keeps open across
- * chunks and logs how many connects the chunks took. Called once after every download, however
- * it ended, so no connection outlives one. Implemented in pigeon_https.c.
+ * Names the image the NIDD fetch asks for, by its sha256 as 64 lowercase hex characters, which a
+ * FOTA_REQ carries and the HTTPS route does not need; -EINVAL for anything else.
+ * pigeon_fota_apply() calls it before its first download. The NIDD fetch fills buf exactly or
+ * fails: -ETIMEDOUT when no reply came after CONFIG_PIGEON_NIDD_FOTA_SENDS requests, -ENOENT
+ * when the platform answered FOTA_NONE naming this image (no such image), never -EAGAIN; res is
+ * zeroed.
+ */
+int pigeon_transport_firmware_target(const char *sha256);
+#endif
+
+/*
+ * Ends a download however it ended. On HTTPS (pigeon_https.c) it closes the connection
+ * pigeon_transport_download_firmware() keeps open across chunks and logs how many connects the
+ * chunks took; pigeon_fota_apply() calls it once after every download, so no connection outlives
+ * one. On NIDD frames (pigeon_nidd.c) it asks for the radio release that a pull bringing a chunk
+ * mid-image leaves to the next request; pigeon_fota_apply() calls it once after its download loop.
  */
 void pigeon_transport_download_firmware_done(void);
 #endif /* CONFIG_PIGEON_FOTA */

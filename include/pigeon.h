@@ -564,6 +564,15 @@ bool pigeon_fota_update_available(const struct pigeon_fota_info *info);
  * state can't be trusted (see that option's help). Without it, a failed
  * or interrupted call restarts from byte 0 on the next shadow poll.
  *
+ * A NIDD build with CONFIG_PIGEON_FOTA_TRANSPORT_NIDD asks for the image in
+ * FOTA_REQ frames instead of Range GETs, and answers -ENOENT when the
+ * platform no longer offers it. With CONFIG_PIGEON_FOTA_WINDOW_SEC above 0
+ * (NIDD's default is 60) it stops with -ETIME once that window has passed,
+ * progress kept: call it again, at the next wake, to resume.
+ *
+ * Must not be called from the NIDD receive thread, which is where the
+ * chunks arrive (the shadow event callback runs there).
+ *
  * @return 0 on success, negative errno on failure.
  */
 int pigeon_fota_apply(const struct pigeon_fota_info *info);

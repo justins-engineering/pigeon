@@ -334,11 +334,12 @@ config PIGEON_COAP_BLOCK2_MIN_SIZE
 
 endif # PIGEON_CONNECTOR_COAP
 
-# Also live on an MQTT, NIDD or CoAP build that carries FOTA: the image fetch
-# is an ordinary HTTPS request served by pigeon_https.c, so it needs the same
-# socket knobs even though the connector itself is somewhere else.
-if PIGEON_CONNECTOR_HTTPS || \
-   ((PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD || PIGEON_CONNECTOR_COAP) && PIGEON_FOTA)
+# Also live on an MQTT or CoAP build that carries FOTA, and on a NIDD one that
+# fetches its image over HTTPS: that fetch is an ordinary HTTPS request served
+# by pigeon_https.c, so it needs the same socket knobs even though the
+# connector itself is somewhere else.
+if PIGEON_CONNECTOR_HTTPS || ((PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_COAP) && PIGEON_FOTA) || \
+   PIGEON_FOTA_TRANSPORT_HTTPS
 
 config PIGEON_HTTPS_SEC_TAG
   int "TLS sec_tag for the Pigeon HTTPS requests"
@@ -355,11 +356,11 @@ config PIGEON_HTTPS_SEC_TAG
     different server from the broker and therefore usually a different tag
     from CONFIG_PIGEON_MQTT_SEC_TAG -- and necessarily so in PSK mode,
     where that tag holds a pre-shared key rather than a CA certificate.
-    On a NIDD build with CONFIG_PIGEON_FOTA it is the tag for that same
-    firmware host, reached over the IP PDN beside the Non-IP one. On a
-    CoAP build with CONFIG_PIGEON_FOTA it is the firmware host's CA and
-    must differ from CONFIG_PIGEON_COAP_SEC_TAG (a build error): a PSK
-    beside a CA makes the nRF91 modem offer PSK suites on that tag, and
+    On a NIDD build with CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS it is the tag
+    for that same firmware host, reached over the IP PDN beside the Non-IP
+    one. On a CoAP build with CONFIG_PIGEON_FOTA it is the firmware host's
+    CA and must differ from CONFIG_PIGEON_COAP_SEC_TAG (a build error): a
+    PSK beside a CA makes the nRF91 modem offer PSK suites on that tag, and
     the image fetch cannot connect. Both default to 1, so such a build
     names at least one of them.
 
@@ -387,7 +388,7 @@ config PIGEON_HTTPS_NATIVE_TLS
     connector socket: shadow, telemetry, log upload, and FOTA downloads.
     CONFIG_PIGEON_WS opens its own sockets and does not honor this yet.
 
-endif # PIGEON_CONNECTOR_HTTPS || (another connector && PIGEON_FOTA)
+endif # HTTPS connector, MQTT or CoAP with FOTA, or NIDD FOTA over HTTPS
 
 if PIGEON_CONNECTOR_MQTT
 
@@ -587,9 +588,9 @@ config PIGEON_NIDD_DEDICATED_CID
   bool "Carry Non-IP on a PDP context of its own"
   default y
   help
-    Non-IP on a new context, IP left on the default one, which firmware download needs.
-    Off only on a NIDD-only plan: the default context becomes Non-IP, the device has no IP
-    at all, and CONFIG_PIGEON_FOTA cannot be enabled.
+    Non-IP on a new context, IP left on the default one, which a firmware download over
+    HTTPS needs. Off only on a NIDD-only plan: the default context becomes Non-IP, the
+    device has no IP at all, and CONFIG_PIGEON_FOTA fetches its image in NIDD frames.
 
 config PIGEON_NIDD_RAI_IDLE_MS
   int "Quiet time after an owed reply before releasing the radio (ms)"
@@ -663,8 +664,10 @@ config PIGEON_SHADOW_CONFIG_MAX
 config PIGEON_LOG_UPLOAD
   bool "Remote log upload (Zephyr dictionary-based logging)"
   default n
-  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_COAP || PIGEON_CONNECTOR_MQTT
+  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_COAP || PIGEON_CONNECTOR_MQTT || \
+             PIGEON_CONNECTOR_NIDD
   select LOG_DICTIONARY_SUPPORT
+  select RING_BUFFER
   help
     Capture this device's log output via Zephyr's dictionary-based
     logging (CONFIG_LOG_DICTIONARY_SUPPORT -- the records carry only
@@ -686,6 +689,16 @@ config PIGEON_LOG_UPLOAD
     than one datagram's worth is sent as an RFC 7959 Block1
     sequence, so CONFIG_PIGEON_LOG_UPLOAD_BUF_SIZE is not capped by
     the CoAP frame size.
+
+    NIDD has no logs route: the ring keeps whole records, and up to
+    CONFIG_PIGEON_NIDD_LOG_FRAMES_PER_WAKE LOG frames of them follow
+    each TELEMETRY frame that sent, on that frame's connection. There
+    is no timer and no size trigger, since each would be a radio
+    access. A record over 1255 bytes is dropped and counted. It needs
+    CONFIG_LOG_MODE_DEFERRED, which the build checks, and one thread
+    driving log processing (the log thread, or a single caller of
+    log_process()), which it cannot: two callers would interleave
+    their bytes in the one record buffer.
 
     Requires a log mode that dispatches to backends, i.e. NOT
     CONFIG_LOG_MODE_MINIMAL (which never calls a backend at all, so
@@ -709,9 +722,44 @@ config PIGEON_LOG_UPLOAD_BUF_SIZE
     than blocking the caller or growing without bound -- see
     pigeon_log_backend.c.
 
+config PIGEON_NIDD_LOG_FRAMES_PER_WAKE
+  int "LOG frames sent after each TELEMETRY frame"
+  default 1
+  range 1 4
+  depends on PIGEON_CONNECTOR_NIDD
+  help
+    Each frame carries at most 1255 bytes of whole records and rides
+    the connection the TELEMETRY frame opened, so it costs no radio
+    access of its own. Two drain the default 2048-byte ring. Each
+    send holds the module lock for up to the socket's 30 s send
+    timeout, so a pigeon_shadow_report() from another thread can give
+    up meanwhile with -EBUSY.
+
+choice PIGEON_NIDD_LOG_ENCODING
+  prompt "LOG frame encoding"
+  default PIGEON_NIDD_LOG_COBS
+  depends on PIGEON_CONNECTOR_NIDD
+  help
+    Named by the frame's encoding byte, so the platform reads either.
+
+config PIGEON_NIDD_LOG_COBS
+  bool "COBS"
+  help
+    The records with every NUL byte stuffed out, the rule every NIDD
+    frame follows. Up to 5 bytes longer a frame.
+
+config PIGEON_NIDD_LOG_RAW
+  bool "Raw"
+  help
+    The records as they are, NULs included. Only for a carrier proven
+    to pass a NUL uplink unaltered, which Verizon's is not yet.
+
+endchoice
+
 config PIGEON_LOG_UPLOAD_BATCH_SIZE
   int "Pigeon log upload batch flush threshold (bytes)"
   default 512
+  depends on !PIGEON_CONNECTOR_NIDD
   range 1 PIGEON_LOG_UPLOAD_BUF_SIZE
   help
     Once this many bytes have accumulated in the ring buffer, a
@@ -721,6 +769,7 @@ config PIGEON_LOG_UPLOAD_BATCH_SIZE
 config PIGEON_LOG_UPLOAD_MAX_INTERVAL_MS
   int "Pigeon log upload max flush interval (ms)"
   default 60000
+  depends on !PIGEON_CONNECTOR_NIDD
   help
     Upper bound on how long a partially-filled batch waits before
     being flushed anyway, so low log-volume devices still ship
@@ -733,10 +782,10 @@ config PIGEON_FOTA
   bool "Firmware-over-the-air (FOTA) updates via MCUboot"
   default n
   depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_COAP || \
-             (PIGEON_CONNECTOR_NIDD && PIGEON_NIDD_DEDICATED_CID)
+             PIGEON_CONNECTOR_NIDD
   depends on BOOTLOADER_MCUBOOT
   depends on IMG_MANAGER
-  select HTTP_CLIENT
+  select HTTP_CLIENT if !PIGEON_FOTA_TRANSPORT_NIDD
   select PSA_CRYPTO
   select PSA_WANT_ALG_SHA_256
   select IMG_ERASE_PROGRESSIVELY if !PIGEON_FOTA_NCS
@@ -756,18 +805,19 @@ config PIGEON_FOTA
     already built under sysbuild with MCUboot (CONFIG_BOOTLOADER_MCUBOOT,
     CONFIG_IMG_MANAGER -- see https_init's sysbuild.conf).
 
-    The download is always HTTPS, on either connector that supports it: a
-    firmware image runs to megabytes, the device route already serves it
+    The download is HTTPS on the HTTPS and MQTT connectors: a firmware
+    image runs to megabytes, the device route already serves it
     Range-chunked with device-side resume, and every MQTT-capable device
     already has TCP and TLS. An MQTT build therefore keeps the HTTPS
     fetch and names its own https:// base in
     CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT below, since CONFIG_PIGEON_ENDPOINT
-    there names the broker. A NIDD build fetches the same way over the IP
-    PDN beside its Non-IP one, which is why it needs
-    CONFIG_PIGEON_NIDD_DEDICATED_CID. A CoAP build fetches the same way:
-    the shadow that names the image arrives over CoAP and the image itself
-    over HTTPS, because a megabyte in 1 KB DTLS blocks would be a
-    platform request per block with no resume.
+    there names the broker. A NIDD build pulls the image in NIDD frames
+    by default (CONFIG_PIGEON_FOTA_TRANSPORT_NIDD), since its plan may
+    carry no IP data worth the name; it can fetch over HTTPS on the IP PDN
+    instead. A CoAP build fetches over HTTPS too: the shadow that names
+    the image arrives over CoAP and the image itself over HTTPS, because a
+    megabyte in 1 KB DTLS blocks would be a platform request per block
+    with no resume.
 
     Default backend is upstream Zephyr's own flash_img/stream_flash +
     boot_request_upgrade() (see PIGEON_FOTA_NCS below for the vendor
@@ -793,9 +843,98 @@ config PIGEON_FOTA
 
 if PIGEON_FOTA
 
+choice PIGEON_FOTA_TRANSPORT
+  prompt "How a NIDD build fetches its firmware image"
+  depends on PIGEON_CONNECTOR_NIDD
+  default PIGEON_FOTA_TRANSPORT_NIDD
+
+config PIGEON_FOTA_TRANSPORT_NIDD
+  bool "NIDD frames (FOTA_REQ and FOTA_CHUNK)"
+  help
+    The device asks for the image a slice at a time in FOTA_REQ frames and
+    the platform answers each in that uplink's tail with FOTA_CHUNK
+    frames, so every chunk rides a connection the device opened: a push to
+    an idle NB-IoT device is lost, and a reply inside its connection
+    arrives. The platform keeps no transfer state, so the device asks
+    again for whatever did not arrive, and the FOTA loop's resume, budget
+    and SHA-256 verify work as on HTTPS. Needs no IP, no token and no
+    firmware host.
+
+config PIGEON_FOTA_TRANSPORT_HTTPS
+  bool "HTTPS over the IP PDN beside the Non-IP one"
+  depends on PIGEON_NIDD_DEDICATED_CID
+  help
+    The HTTPS device route, as an HTTPS-connector build fetches it, over
+    the default IP context. Needs CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT,
+    CONFIG_PIGEON_TOKEN and a plan whose IP data covers an image.
+
+endchoice
+
+if PIGEON_FOTA_TRANSPORT_NIDD
+
+config PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST
+  int "FOTA_CHUNK frames each FOTA_REQ asks for"
+  default 1
+  range 1 4
+  help
+    Each frame carries 1280 image bytes, and the platform sends a
+    request's frames about 0.8 s apart, so one frame a request keeps
+    every reply to a single downlink, the shape the network was measured
+    to hold. More frames a request mean fewer uplinks and a longer
+    connection per request. Sets CONFIG_PIGEON_FOTA_CHUNK_SIZE.
+
+config PIGEON_NIDD_FOTA_RESEND_MS
+  int "Ask again after this long with no chunk (ms)"
+  default 2500
+  range 1000 10000
+  help
+    A reply took 2.12 s median and 3.03 s at most from the request, and
+    the network released the connection 2.9 to 3.2 s after its last
+    downlink, after which a reply goes to paging and may be lost. Asking
+    again at 2.5 s keeps the connection up and repairs a lost reply
+    without waiting for the loop's backoff. Counted from the request's
+    send returning, so time spent opening the connection is not part of
+    it.
+
+config PIGEON_NIDD_FOTA_SENDS
+  int "Requests sent for one slice before the FOTA loop retries it"
+  default 4
+  range 1 10
+  help
+    At the default resend interval four sends span 10 s, past the latest
+    re-paged reply measured (9.96 s). After that the pull answers
+    -ETIMEDOUT and CONFIG_PIGEON_FOTA_CHUNK_RETRIES and its backoff take
+    over, each retry likely on a new connection.
+
+endif # PIGEON_FOTA_TRANSPORT_NIDD
+
+config PIGEON_FOTA_WINDOW_SEC
+  int "Longest pigeon_fota_apply() asks for image bytes in one call (seconds)"
+  default 60 if PIGEON_FOTA_TRANSPORT_NIDD
+  default 0
+  range 0 3600
+  help
+    0 fetches the whole image in one call. A positive value ends
+    pigeon_fota_apply() with -ETIME once this long has passed since its
+    first request, with the progress kept for the next call to resume.
+    The request then under way still runs out: up to
+    CONFIG_PIGEON_NIDD_FOTA_SENDS sends with no reply (10 s at the
+    defaults), plus any wait to open the connection for them. A retry
+    backoff that would end past the window is skipped. NIDD defaults to
+    60, so an update spreads over many wakes and no wake holds the radio
+    for long: whether a connection lasting a whole update counts as one
+    of the carrier's four radio accesses an hour is Verizon's to answer.
+    Set 0 for one session per update. A call that ends here having moved
+    nothing is charged to the attempt budget, so a transfer stuck at one
+    offset still stops. Those charges add up over the whole update, not
+    only in a row: the first call takes one, so at the default
+    CONFIG_PIGEON_FOTA_MAX_ATTEMPTS_PER_VERSION two calls that move nothing
+    anywhere in an update of many wakes spend it, until a new shadow
+    target_version reopens it.
+
 config PIGEON_FOTA_HTTPS_ENDPOINT
   string "HTTPS device base the firmware image is fetched from"
-  depends on PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD || PIGEON_CONNECTOR_COAP
+  depends on PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_COAP || PIGEON_FOTA_TRANSPORT_HTTPS
   default ""
   help
     This pigeon's own https:// device base, e.g.
@@ -806,14 +945,14 @@ config PIGEON_FOTA_HTTPS_ENDPOINT
     build the Non-IP APN (nidd://VZWSCEF), and on a CoAP build the
     terminator (coaps://host:5684/...).
 
-    Required whenever CONFIG_PIGEON_FOTA is on with the MQTT, NIDD or CoAP
-    connector, and enforced at build time rather than at download time: an
-    empty value, or one that does not start with https://, is a
-    BUILD_ASSERT in pigeon_https.c, not a device that gets a firmware
-    target and then cannot fetch it. The same build must also
-    carry CONFIG_PIGEON_TOKEN, even in MQTT's PSK mode and on CoAP, because
-    the image fetch is an ordinary device-authenticated HTTPS request
-    whatever the connector itself uses.
+    Required whenever CONFIG_PIGEON_FOTA is on with the MQTT or CoAP
+    connector or CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS, and enforced at build
+    time rather than at download time: an empty value, or one that does
+    not start with https://, is a BUILD_ASSERT in pigeon_https.c, not a
+    device that gets a firmware target and then cannot fetch it. The same
+    build must also carry CONFIG_PIGEON_TOKEN, even in MQTT's PSK mode and
+    on CoAP, because the image fetch is an ordinary device-authenticated
+    HTTPS request whatever the connector itself uses.
 
     A CoAP build with CONFIG_PIGEON_COAP_HTTPS_SHADOW reads and acks its
     shadow here too when the application falls back to HTTPS.
@@ -920,6 +1059,10 @@ config PIGEON_FOTA_RESUME
 
 config PIGEON_FOTA_CHUNK_SIZE
   int "FOTA download chunk size (bytes)"
+  default 1280 if PIGEON_FOTA_TRANSPORT_NIDD && PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST = 1
+  default 2560 if PIGEON_FOTA_TRANSPORT_NIDD && PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST = 2
+  default 3840 if PIGEON_FOTA_TRANSPORT_NIDD && PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST = 3
+  default 5120 if PIGEON_FOTA_TRANSPORT_NIDD && PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST = 4
   default 2048
   help
     Size of each Range-GET request issued against
@@ -927,7 +1070,9 @@ config PIGEON_FOTA_CHUNK_SIZE
     receive/staging buffers this allocates. Each chunk is written
     straight to flash as it arrives (see pigeon_fota_apply() in
     pigeon_fota.c) -- the full image is never buffered whole in RAM,
-    only this window of it.
+    only this window of it. On CONFIG_PIGEON_FOTA_TRANSPORT_NIDD it is
+    CONFIG_PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST frames of 1280 bytes, and
+    the build fails if set to anything else.
 
 config PIGEON_FOTA_CHUNK_YIELD_MS
   int "Pause between FOTA chunk downloads (ms)"
@@ -1604,8 +1749,8 @@ config PIGEON_TOKEN
     that record is empty, belongs to another endpoint, or holds a token
     that expires before this one does. Read by the HTTPS connector (the
     Authorization header) and by CONFIG_PIGEON_MQTT_AUTH_CERT (the CONNECT
-    password). A NIDD build reads it only for CONFIG_PIGEON_FOTA, whose
-    image fetch is an HTTPS request over the IP PDN. The connectors that
+    password). A NIDD build reads it only for CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS,
+    whose image fetch is an HTTPS request over the IP PDN. The connectors that
     authenticate through a PSK handshake instead -- CoAP, and
     CONFIG_PIGEON_MQTT_AUTH_PSK -- read it only for CONFIG_PIGEON_FOTA's
     image fetch: the platform maps the handshake identity to the pigeon and

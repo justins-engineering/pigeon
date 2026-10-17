@@ -84,20 +84,54 @@ byte; this table summarises it:
 |---|---|---|---|
 | `0x01` | `TELEMETRY` | device to platform | `<sequence>\n`, then a telemetry route body, flat or batched |
 | `0x02` | `SHADOW_REPORT` | device to platform | A shadow report route body |
-| `0x03` | reserved | device to platform | Log upload, not offered |
+| `0x03` | `LOG` | device to platform | `<sequence>\n`, an encoding byte, then whole dictionary log records in that encoding |
 | `0x04` | `HELLO` | device to platform | The claim key as 32 lowercase hex characters |
+| `0x05` | `FOTA_REQ` | device to platform | `<sha16> <offset> <len>\n`: the first 16 hex characters of the image's sha256, then decimal byte counts |
 | `0x81` | `SHADOW` | platform to device | `<target_version> <current_version>\n`, `target_config`, tag |
-| `0x82` | `STATUS` | platform to device | `<code> <arg>\n`, tag; codes `0` STORED, `1` PAUSED, `2` UNCLAIMED |
+| `0x82` | `STATUS` | platform to device | `<code> <arg>\n`, tag; codes `0` STORED, `1` PAUSED, `2` UNCLAIMED, `3` FOTA_NONE |
 | `0x83` | reserved | platform to device | Application data, not offered |
+| `0x84` | `FOTA_CHUNK` | platform to device | `<sha16> <offset> <total>\n`, COBS of up to 1280 image bytes, tag |
 
 No frame holds a NUL byte. A platform frame ends in a 16-character tag,
 the lowercase hex of the first 8 bytes of HMAC-SHA256 over every byte
 before it, keyed by the claim key; the library drops a frame whose tag
-does not verify. Device frames carry no tag. A `TELEMETRY` frame opens with
-its send sequence, a u32 in decimal that starts at a random value each boot
-and counts up by one per frame: the carrier can deliver one frame twice,
-and the platform stores a frame it has already seen only once, so the
-sequence is what keeps two sends of the same readings apart.
+does not verify. Device frames carry no tag. A `TELEMETRY` or `LOG` frame
+opens with its send sequence, a u32 in decimal that starts at a random
+value each boot and counts up by one per frame of either type: the carrier
+can deliver one frame twice, and the platform stores a frame it has
+already seen only once, so the sequence is what keeps two sends of the
+same readings or records apart.
+
+With `CONFIG_PIGEON_LOG_UPLOAD`, the log backend keeps whole dictionary
+records and sends them as up to `CONFIG_PIGEON_NIDD_LOG_FRAMES_PER_WAKE`
+(default 1) `LOG` frames after each `TELEMETRY` frame that sent, on the
+connection it opened, so logs cost no radio access of their own. Each frame
+holds at most 1255 bytes of records; one larger record is dropped and
+counted. The records travel COBS-encoded (encoding byte `c`), which keeps
+the frame NUL-free; `CONFIG_PIGEON_NIDD_LOG_RAW` (byte `r`) is for a
+carrier proven to pass NULs uplink. It needs `CONFIG_LOG_MODE_DEFERRED`.
+
+With `CONFIG_PIGEON_FOTA`, the image comes down in frames by default
+(`CONFIG_PIGEON_FOTA_TRANSPORT_NIDD`; `_HTTPS` keeps the old fetch over an
+IP context). The device asks with `FOTA_REQ` and the platform answers in
+that uplink's tail with up to `CONFIG_PIGEON_NIDD_FOTA_CHUNKS_PER_REQUEST`
+(default 1, at most 4) `FOTA_CHUNK` frames of 1280 bytes, COBS-encoded
+because ThingSpace refuses a downlink holding two adjacent NULs. The
+platform keeps no transfer state, so the device repairs every loss: with
+no chunk for `CONFIG_PIGEON_NIDD_FOTA_RESEND_MS` (2500) it asks again from
+the first chunk still missing, which also keeps the connection the network
+releases about 3 s after its last downlink, and after
+`CONFIG_PIGEON_NIDD_FOTA_SENDS` (4) requests it hands the FOTA loop
+`-ETIMEDOUT` for its own retry. A chunk is accepted once, by image and
+offset; copies and late arrivals are dropped. `FOTA_REQ` is not billable,
+so a paused account still receives firmware, and `STATUS FOTA_NONE` naming
+the image being pulled means the platform no longer offers it, which stops
+the update; one naming another image answers a late copy of an older
+request and is ignored.
+`CONFIG_PIGEON_FOTA_WINDOW_SEC` (60 on NIDD) ends each `pigeon_fota_apply()`
+call with `-ETIME` after that long, progress kept, so an update spreads
+over many wakes; 0 runs it in one session. Resume, the attempt budget, the
+SHA-256 check and MCUboot's signature are the same as on HTTPS.
 
 What the connector asks of the device, and what the library does about it:
 
@@ -168,10 +202,11 @@ firmware update path on top of the shadow sync above: `pigeon.h` declares
   from the build-time `CONFIG_PIGEON_FOTA_CURRENT_VERSION` string.
 - `pigeon_fota_apply(info)` — chunked, device-authed HTTP Range GETs
   against `<CONFIG_PIGEON_ENDPOINT>/firmware`
-  (`CONFIG_PIGEON_FOTA_CHUNK_SIZE` bytes at a time, always over HTTPS: on
-  the HTTPS connector, on MQTT, on CoAP, and on NIDD with a dedicated
-  Non-IP context, the last three fetching from
-  `CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT` with `CONFIG_PIGEON_TOKEN`),
+  (`CONFIG_PIGEON_FOTA_CHUNK_SIZE` bytes at a time, over HTTPS on the
+  HTTPS connector, on MQTT, on CoAP, and on NIDD with
+  `CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS`, the last three fetching from
+  `CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT` with `CONFIG_PIGEON_TOKEN`; a NIDD
+  build asks in `FOTA_REQ` frames instead by default, see NIDD above),
   writing straight into MCUboot's secondary slot via Zephyr's `flash_img`
   (NCS's `dfu_target` with `CONFIG_PIGEON_FOTA_NCS`)
   as each chunk arrives — the image is never held whole in RAM. Verifies
@@ -319,7 +354,8 @@ ones worth knowing before reading it:
   `CONFIG_PIGEON_MQTT_AUTH_CERT` or `_PSK`; NIDD needs
   `CONFIG_PIGEON_NIDD_CLAIM_KEY` and has `_DEDICATED_CID` (default y),
   `_RAI_IDLE_MS`, `_REPLY_WAIT_SEC`, `_SHADOW_WAIT_SEC` and
-  `_THREAD_STACK_SIZE`.
+  `_THREAD_STACK_SIZE`, and with FOTA in frames `_FOTA_CHUNKS_PER_REQUEST`,
+  `_FOTA_RESEND_MS` and `_FOTA_SENDS`.
 - `CONFIG_PIGEON_ENDPOINT` / `CONFIG_PIGEON_TOKEN` — the backend URL and
   the pigeon's bearer credential. Deliberately not nested under
   `CONFIG_PIGEON`, since `pigeon_core.c` reads them either way. The token
@@ -329,7 +365,7 @@ ones worth knowing before reading it:
   mode) never read it, so those builds may leave it empty, unless they
   also enable `CONFIG_PIGEON_FOTA`: the image download is an HTTPS request
   that carries the token, the same one the platform keeps for the pigeon.
-  NIDD reads it only for FOTA over the IP PDN.
+  NIDD reads it only for `CONFIG_PIGEON_FOTA_TRANSPORT_HTTPS`.
 - `CONFIG_PIGEON_TOKEN_ROTATION` (HTTPS, needs a settings backend, `default n`)
   — lets the platform replace the token without a reflash. The device keeps
   the token it rotated to in its pigeon's own settings record,
@@ -346,8 +382,8 @@ ones worth knowing before reading it:
 - Optional features, all `default n` unless noted:
   `CONFIG_PIGEON_WS` (a persistent push channel alongside HTTPS),
   `CONFIG_PIGEON_TELEMETRY_BATCH`, `CONFIG_PIGEON_FOTA` (with
-  `_RESUME`, `default y` wherever a settings backend exists, and
-  `_ATTEMPT_BUDGET`), `CONFIG_PIGEON_LOG_UPLOAD`,
+  `_RESUME`, `default y` wherever a settings backend exists,
+  `_ATTEMPT_BUDGET` and `_WINDOW_SEC`), `CONFIG_PIGEON_LOG_UPLOAD`,
   `CONFIG_PIGEON_WATCHDOG`, `CONFIG_PIGEON_REBOOT_ON_FATAL`,
   `CONFIG_PIGEON_SHELL`.
 - `CONFIG_PIGEON_LOG_LEVEL` — 0 (none) to 4 (debug), default 3.
