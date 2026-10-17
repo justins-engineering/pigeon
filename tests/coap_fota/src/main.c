@@ -449,8 +449,8 @@ static void assert_slot_holds_image(void) {
   flash_area_close(fa);
 }
 
-/* The shadow names the image over CoAP; the image itself comes from the HTTPS host, chunk by
- * chunk, with the pigeon's bearer token. */
+/* Whichever connector named it, the image comes from the HTTPS host, chunk by chunk, with the
+ * pigeon's bearer token. */
 ZTEST(FOTA_SUITE, test_image_comes_over_https_with_the_token) {
   struct pigeon_fota_info info = target("1.1.0");
 
