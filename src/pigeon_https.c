@@ -10,26 +10,21 @@
 #include <zephyr/net/tls_credentials.h>
 
 #include "pigeon_internal.h"
+#include "pigeon_shadow_wire.h"
+#include "pigeon_token.h"
+
+#if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
+#include "pigeon_coap_internal.h"
+#endif
 
 LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 #define PIGEON_HTTPS_HOST_MAX 128
 #define PIGEON_HTTPS_PATH_MAX 128
 /* Sizes both the HTTP parser scratch buffer and the accumulated-body buffer
- * below off CONFIG_PIGEON_SHADOW_CONFIG_MAX (via PIGEON_HTTPS_CONFIG_MAX,
- * pigeon_internal.h), since a shadow GET body is by far the largest thing
- * either ever holds: two configs -- each up to CONFIG_MAX raw, and carried
- * on the wire as an escaped JSON string, where the dashboard-authored
- * quote/backslash density observed in real configs stays well under the
- * +25% growth budgeted here -- plus ~110 bytes of version/timestamp/key
- * framing, rounded up to 128. A fixed size with no escape headroom sits
- * one quote-dense config away from silent truncation; this formula gives
- * 2*400 + 128 = 928 bytes at the 320-byte default. */
-#define PIGEON_HTTPS_RECV_BUF_LEN \
-  (2 * (PIGEON_HTTPS_CONFIG_MAX + PIGEON_HTTPS_CONFIG_MAX / 4) + 128)
-/* PIGEON_HTTPS_CONFIG_MAX itself now lives in pigeon_internal.h -- pigeon_ws.c's
- * shadow_update frame decode (see zephyr/Kconfig: CONFIG_PIGEON_WS) shares the
- * same cap on target_config/current_config, so one file owns the definition. */
+ * below: a shadow GET body is by far the largest thing either ever holds
+ * (PIGEON_SHADOW_DOC_MAX, pigeon_shadow_wire.h). */
+#define PIGEON_HTTPS_RECV_BUF_LEN PIGEON_SHADOW_DOC_MAX
 #define PIGEON_HTTPS_AUTH_HEADER_MAX 384
 
 /*
@@ -37,14 +32,14 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
  *
  * Normally the connector's own: CONFIG_PIGEON_ENDPOINT is an
  * https://host/device/pigeons/<id> base and every operation hangs a leaf off
- * it. On a CONFIG_PIGEON_CONNECTOR_MQTT or _NIDD build this file is compiled
- * for one reason only -- the FOTA image fetch, which stays on HTTPS because a
- * megabyte-scale image has no business on an MQTT session or a NIDD frame and
- * the platform already serves it Range-chunked -- and there
- * CONFIG_PIGEON_ENDPOINT names the broker or the Non-IP APN, neither of which
- * serves firmware. So those builds point this at its own symbol instead, and
- * the mismatch cannot happen silently: the two are different strings with
- * different Kconfig help.
+ * it. On a CONFIG_PIGEON_CONNECTOR_MQTT, _NIDD or _COAP build this file is
+ * compiled for one reason only -- the FOTA image fetch, which stays on HTTPS
+ * because a megabyte-scale image has no business on an MQTT session, a NIDD
+ * frame or a run of DTLS blocks and the platform already serves it
+ * Range-chunked -- and there CONFIG_PIGEON_ENDPOINT names the broker, the
+ * Non-IP APN or the CoAP terminator, none of which serves firmware. So those
+ * builds point this at its own symbol instead, and the mismatch cannot happen
+ * silently: the two are different strings with different Kconfig help.
  */
 #if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
 #define PIGEON_HTTPS_ENDPOINT        CONFIG_PIGEON_ENDPOINT
@@ -60,14 +55,34 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 BUILD_ASSERT(
     sizeof(CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT) > 1,
     "CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT must name this pigeon's https:// device base on an "
-    "MQTT or NIDD build: CONFIG_PIGEON_ENDPOINT names the broker or the APN, not a firmware host"
+    "MQTT, NIDD or CoAP build: CONFIG_PIGEON_ENDPOINT names the broker, the APN or the CoAP "
+    "terminator, not a firmware host"
 );
+/* The fetch dials TLS on 443 whatever the scheme says, so a coaps:// base copied from the
+ * connector's own endpoint would fail only at download time. Checked where the compiler folds
+ * the comparison (GCC and Clang). */
+#if defined(__GNUC__)
+BUILD_ASSERT(
+    __builtin_strncmp(CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT, "https://", sizeof("https://") - 1) == 0,
+    "CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT must start with https://"
+);
+#endif
 BUILD_ASSERT(
     sizeof(CONFIG_PIGEON_TOKEN) > 1,
-    "CONFIG_PIGEON_TOKEN must be set for FOTA on an MQTT or NIDD build: the image fetch is an "
-    "ordinary device-authenticated HTTPS request, even when the connector itself carries no "
-    "token"
+    "CONFIG_PIGEON_TOKEN must be set for FOTA on an MQTT, NIDD or CoAP build: the image fetch "
+    "is an ordinary device-authenticated HTTPS request, even when the connector itself carries "
+    "no token"
 );
+
+#if defined(CONFIG_PIGEON_CONNECTOR_COAP)
+/* The CoAP connector writes its PSK at its own tag, and a PSK beside a CA makes the nRF91 modem
+ * offer PSK suites on that tag's TLS sockets: every image fetch then fails to connect. */
+BUILD_ASSERT(
+    CONFIG_PIGEON_HTTPS_SEC_TAG != CONFIG_PIGEON_COAP_SEC_TAG,
+    "CONFIG_PIGEON_HTTPS_SEC_TAG must differ from CONFIG_PIGEON_COAP_SEC_TAG on a CoAP build "
+    "with FOTA: the firmware host's CA cannot share a tag with the connector's PSK"
+);
+#endif
 #endif
 
 /* This module's requests run under the shared transport lock
@@ -90,8 +105,10 @@ BUILD_ASSERT(
  * would leave a WS reconnect free to handshake underneath an HTTPS
  * request.
  *
- * Held for one connect/request/close only, never across a multi-chunk
- * download, so a FOTA transfer still interleaves with shadow polling. */
+ * Held for one request at a time, never across a multi-chunk download, so a
+ * FOTA transfer still interleaves with shadow polling. The image fetch keeps
+ * its connection open between chunks, outside the lock: an established
+ * socket is not a handshake, and only the lock's holder touches its fd. */
 
 /* How long the log-upload path waits for the lock before giving up on a
  * batch. Bounded rather than K_FOREVER because it runs on the system
@@ -115,45 +132,16 @@ static bool pigeon_https_endpoint_parsed;
 /* The connector proper: the three device-facing operations and the shadow
  * decode behind them. Compiled out when this file is built ONLY to carry the
  * FOTA download for another connector (see the endpoint note at the top),
- * where the MQTT or NIDD connector defines these same hooks and the image
- * fetch is all that is wanted from here. */
+ * where that connector defines these same hooks and the image fetch is all
+ * that is wanted from here. */
 static uint8_t pigeon_https_recv_buf[PIGEON_HTTPS_RECV_BUF_LEN];
 
-/* Body accumulated across (possibly multiple) http_response_cb_t calls. */
+/* A shadow GET's response body, or a shadow report's request body. */
 static char pigeon_https_body[PIGEON_HTTPS_RECV_BUF_LEN];
-static size_t pigeon_https_body_len;
 
-/* Wire shape of the JSON body GET <endpoint>/shadow returns (mirrors
- * capsules::PigeonShadow; see pigeon_shadow_doc in pigeon.h). target_config/
- * current_config are themselves JSON objects serialized as a string on the
- * wire (e.g. "target_config":"{\"log\":true}") -- decoding them with
- * JSON_TOK_STRING would hand back a raw, still-escaped pointer into
- * pigeon_https_body: '{\"log\":true}' is not valid JSON, so the app's own
- * json_obj_parse() on target_config would fail downstream regardless of
- * which keys/values it held. JSON_TOK_STRING_BUF actually unescapes into
- * a fixed-size buffer instead, so these are plain arrays (not pointers) and
- * this whole struct is a static instance (not a local), decoded into
- * directly -- pigeon_shadow_doc's target_config/current_config pointers
- * (see pigeon_shadow_get() below) alias straight into it, which is what
- * keeps them valid "until the next call" as pigeon.h documents, without a
- * separate copy-out step. */
-struct pigeon_shadow_wire {
-  int32_t target_version;
-  int32_t current_version;
-  char target_config[PIGEON_HTTPS_CONFIG_MAX];
-  char current_config[PIGEON_HTTPS_CONFIG_MAX];
-  int64_t updated_at;
-};
-
-static struct pigeon_shadow_wire pigeon_shadow_wire;
-
-static const struct json_obj_descr pigeon_shadow_wire_descr[] = {
-    JSON_OBJ_DESCR_PRIM(struct pigeon_shadow_wire, target_version, JSON_TOK_NUMBER),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_shadow_wire, current_version, JSON_TOK_NUMBER),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_shadow_wire, target_config, JSON_TOK_STRING_BUF),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_shadow_wire, current_config, JSON_TOK_STRING_BUF),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_shadow_wire, updated_at, JSON_TOK_INT64),
-};
+/* Decoded into here, so the pointers pigeon_shadow_get() hands out stay valid until the next
+ * call, as pigeon.h documents. */
+static struct pigeon_shadow_wire pigeon_https_shadow;
 #endif /* CONFIG_PIGEON_CONNECTOR_HTTPS */
 
 /* Splits the endpoint above ("https://host[:port]/path...") into
@@ -198,7 +186,9 @@ static int pigeon_https_parse_endpoint(void) {
   return 0;
 }
 
-static int pigeon_https_connect(void) {
+/* session_cache asks the TLS stack to keep the session for a later connect to resume, which
+ * shortens the reconnects a kept image connection still needs. */
+static int pigeon_https_connect(bool session_cache) {
   /* AF_UNSPEC, not AF_INET: a hard-coded v4 hint fails the resolve outright
    * on an IPv6-only cellular PDN, which hands back only AAAA records for
    * this host -- every request -EHOSTUNREACH, no fallback. Below,
@@ -214,7 +204,12 @@ static int pigeon_https_connect(void) {
   int err = zsock_getaddrinfo(pigeon_https_host, "443", &hints, &addr_list);
 
   if (err) {
-    LOG_ERR("Failed to resolve %s: %d", pigeon_https_host, err);
+    /* DNS_EAI_SYSTEM carries its cause in errno, which the code alone does not name. */
+    if (err == DNS_EAI_SYSTEM) {
+      LOG_ERR("Failed to resolve %s: %d, errno %d", pigeon_https_host, err, errno);
+    } else {
+      LOG_ERR("Failed to resolve %s: %d", pigeon_https_host, err);
+    }
     return -EHOSTUNREACH;
   }
 
@@ -262,6 +257,16 @@ static int pigeon_https_connect(void) {
       continue;
     }
 
+    if (session_cache) {
+      int cache = TLS_SESSION_CACHE_ENABLED;
+
+      /* Resumption only saves time, and a peer may refuse it anyway, so a stack without it
+       * still connects. */
+      if (zsock_setsockopt(sock, SOL_TLS, TLS_SESSION_CACHE, &cache, sizeof(cache))) {
+        LOG_WRN("TLS session cache refused: %d", -errno);
+      }
+    }
+
     err = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
     if (err) {
       LOG_WRN(
@@ -289,41 +294,69 @@ static int pigeon_https_connect(void) {
   return sock;
 }
 
-#if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
-/* The connector proper: the three device-facing operations and the shadow
- * decode behind them. Compiled out when this file is built ONLY to carry the
- * FOTA download for another connector (see the endpoint note at the top),
- * where the MQTT or NIDD connector defines these same hooks and the image
- * fetch is all that is wanted from here. */
-static int pigeon_https_response_cb(
+#if defined(CONFIG_PIGEON_CONNECTOR_HTTPS) || defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
+/* The shadow GET and report, shared by the HTTPS connector and a CoAP build's HTTPS shadow
+ * fallback, each with its own buffers. Every user of them holds the transport lock. */
+struct pigeon_https_shadow_bufs {
+  /* The HTTP parser's scratch. */
+  uint8_t *recv;
+  size_t recv_len;
+  /* A GET's response body, or a report's request body. */
+  char *body;
+  size_t body_len;
+  /* What a GET decodes into, and so what the configs it hands out point into. */
+  struct pigeon_shadow_wire *wire;
+};
+
+/* A response body accumulated across http_response_cb_t calls. */
+struct pigeon_https_body_ctx {
+  char *buf;
+  size_t cap;
+  size_t len;
+  /* The body outgrew buf, which then holds a prefix of it. */
+  bool cut;
+};
+
+/* Accumulates into the pigeon_https_body_ctx in user_data, or drops the body when that is NULL:
+ * no caller reads a POST's answer beyond its status. Keeps no NUL, as the decode takes a length,
+ * so a body fills buf exactly as the CoAP GET's reassembly does. */
+static int pigeon_https_body_cb(
     struct http_response *rsp, enum http_final_call final_data, void *user_data
 ) {
   ARG_UNUSED(final_data);
-  ARG_UNUSED(user_data);
+  struct pigeon_https_body_ctx *body = user_data;
 
-  if (rsp->body_frag_start && rsp->body_frag_len) {
-    size_t copy_len = rsp->body_frag_len;
-
-    if (pigeon_https_body_len + copy_len >= sizeof(pigeon_https_body)) {
-      copy_len = sizeof(pigeon_https_body) - pigeon_https_body_len - 1;
-    }
-
-    memcpy(pigeon_https_body + pigeon_https_body_len, rsp->body_frag_start, copy_len);
-    pigeon_https_body_len += copy_len;
-    pigeon_https_body[pigeon_https_body_len] = '\0';
+  if (!body || !rsp->body_frag_start || !rsp->body_frag_len) {
+    return 0;
   }
+
+  size_t n = rsp->body_frag_len;
+
+  if (n > body->cap - body->len) {
+    n = body->cap - body->len;
+    body->cut = true;
+  }
+
+  memcpy(body->buf + body->len, rsp->body_frag_start, n);
+  body->len += n;
 
   return 0;
 }
 
-static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
+/* GET <endpoint>/shadow into bufs. *status is the HTTP status, 0 when none was read; any but
+ * 200 is -EIO. */
+static int pigeon_https_shadow_get_with(
+    const struct pigeon_https_shadow_bufs *bufs, struct pigeon_shadow_doc *out, uint16_t *status
+) {
+  *status = 0;
+
   int err = pigeon_https_parse_endpoint();
 
   if (err) {
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -336,14 +369,15 @@ static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
   char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
 
   /* dovecote's get_shadow_device() does auth_header.strip_prefix("Bearer
-   * ") -- CONFIG_PIGEON_TOKEN is the raw opaque bearer credential (not a
-   * JWT), so the prefix is added here, not stored in the token itself (a
-   * bare token with no prefix produces a 401 here). */
-  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", CONFIG_PIGEON_TOKEN);
+   * ") -- the token is the raw opaque bearer credential (not a JWT), so the
+   * prefix is added here, not stored in the token itself (a bare token with
+   * no prefix produces a 401 here). */
+  snprintk(
+      auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", pigeon_token_current()
+  );
   const char *headers[] = {auth_header, NULL};
 
-  pigeon_https_body_len = 0;
-  pigeon_https_body[0] = '\0';
+  struct pigeon_https_body_ctx body = {.buf = bufs->body, .cap = bufs->body_len};
 
   struct http_request req = {
       .method = HTTP_GET,
@@ -351,12 +385,12 @@ static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
       .host = pigeon_https_host,
       .protocol = "HTTP/1.1",
       .header_fields = headers,
-      .response = pigeon_https_response_cb,
-      .recv_buf = pigeon_https_recv_buf,
-      .recv_buf_len = sizeof(pigeon_https_recv_buf),
+      .response = pigeon_https_body_cb,
+      .recv_buf = bufs->recv,
+      .recv_buf_len = bufs->recv_len,
   };
 
-  err = http_client_req(sock, &req, 10000, NULL);
+  err = http_client_req(sock, &req, 10000, &body);
   zsock_close(sock);
 
   if (err < 0) {
@@ -364,39 +398,235 @@ static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
     return err;
   }
 
-  if (req.internal.response.http_status_code != 200) {
-    LOG_ERR(
-        "Shadow GET returned HTTP %u %s", req.internal.response.http_status_code,
-        req.internal.response.http_status
-    );
+  *status = req.internal.response.http_status_code;
+
+  if (*status != 200) {
+    LOG_ERR("Shadow GET returned HTTP %u %s", *status, req.internal.response.http_status);
     return -EIO;
   }
 
-  if (pigeon_https_body_len == 0) {
+  /* A prefix is not the document the platform sent, and one cut in trailing whitespace would
+   * still decode. */
+  if (body.cut) {
+    LOG_ERR("Shadow GET body over %u bytes", (unsigned)bufs->body_len);
+    return -EMSGSIZE;
+  }
+
+  if (body.len == 0) {
     LOG_ERR("Shadow GET returned an empty body");
     return -ENODATA;
   }
 
-  int64_t decoded =
-      json_obj_parse(
-          pigeon_https_body, pigeon_https_body_len, pigeon_shadow_wire_descr,
-          ARRAY_SIZE(pigeon_shadow_wire_descr), &pigeon_shadow_wire
-      );
+  return pigeon_shadow_wire_decode(bufs->body, body.len, bufs->wire, out);
+}
 
-  /* All 5 descriptor fields must decode: bits 0-4 set (0x1F). */
-  if (decoded < 0 || (decoded & 0x1F) != 0x1F) {
-    LOG_ERR("Failed to parse shadow response JSON (decoded=%lld)", decoded);
-    return decoded < 0 ? (int)decoded : -EBADMSG;
+/* POST <endpoint>/shadow, the body built in bufs. *status as for the GET; any but 2xx is
+ * -EIO. */
+static int pigeon_https_shadow_report_with(
+    const struct pigeon_https_shadow_bufs *bufs, int32_t current_version,
+    const char *current_config, uint16_t *status
+) {
+  *status = 0;
+
+  /* Before the body below, which would otherwise cut an oversized config mid-JSON. */
+  int err = pigeon_shadow_report_fits(current_config);
+
+  if (err) {
+    return err;
   }
 
-  out->target_version = pigeon_shadow_wire.target_version;
-  out->current_version = pigeon_shadow_wire.current_version;
-  out->target_config = pigeon_shadow_wire.target_config;
-  out->current_config = pigeon_shadow_wire.current_config;
-  out->updated_at = pigeon_shadow_wire.updated_at;
+  /* current_config is embedded verbatim as a raw JSON object -- not a
+   * string value, so it must not be quote-escaped, only trusted to already be valid JSON
+   * (the caller's responsibility, see pigeon_shadow_doc's docs). */
+  int len = snprintk(
+      bufs->body, bufs->body_len, "{\"current_config\":%s,\"current_version\":%d}",
+      current_config, current_version
+  );
+
+  if (len < 0 || (size_t)len >= bufs->body_len) {
+    return -EMSGSIZE;
+  }
+
+  err = pigeon_https_parse_endpoint();
+
+  if (err) {
+    return err;
+  }
+
+  int sock = pigeon_https_connect(false);
+
+  if (sock < 0) {
+    return sock;
+  }
+
+  char url[PIGEON_HTTPS_PATH_MAX + sizeof("/shadow")];
+
+  snprintk(url, sizeof(url), "%s/shadow", pigeon_https_path);
+
+  char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
+
+  snprintk(
+      auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", pigeon_token_current()
+  );
+  const char *headers[] = {auth_header, NULL};
+
+  struct http_request req = {
+      .method = HTTP_POST,
+      .url = url,
+      .host = pigeon_https_host,
+      .protocol = "HTTP/1.1",
+      .header_fields = headers,
+      .content_type_value = "application/json",
+      .payload = bufs->body,
+      .payload_len = (size_t)len,
+      .response = pigeon_https_body_cb,
+      .recv_buf = bufs->recv,
+      .recv_buf_len = bufs->recv_len,
+  };
+
+  err = http_client_req(sock, &req, 10000, NULL);
+  zsock_close(sock);
+
+  if (err < 0) {
+    LOG_ERR("Shadow report POST request failed: %d", err);
+    return err;
+  }
+
+  *status = req.internal.response.http_status_code;
+
+  if (*status < 200 || *status >= 300) {
+    LOG_ERR(
+        "Shadow report POST returned HTTP %u %s", *status, req.internal.response.http_status
+    );
+    return -EIO;
+  }
 
   return 0;
 }
+#endif /* CONFIG_PIGEON_CONNECTOR_HTTPS || CONFIG_PIGEON_COAP_HTTPS_SHADOW */
+
+#if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
+static const struct pigeon_https_shadow_bufs pigeon_https_connector_bufs = {
+    .recv = pigeon_https_recv_buf,
+    .recv_len = sizeof(pigeon_https_recv_buf),
+    .body = pigeon_https_body,
+    .body_len = sizeof(pigeon_https_body),
+    .wire = &pigeon_https_shadow,
+};
+
+static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
+  uint16_t status;
+
+  return pigeon_https_shadow_get_with(&pigeon_https_connector_bufs, out, &status);
+}
+
+#if defined(CONFIG_PIGEON_TOKEN_ROTATION)
+struct pigeon_https_token_ctx {
+  char *dst;
+  size_t cap;
+  size_t len;
+};
+
+static int pigeon_https_token_response_cb(
+    struct http_response *rsp, enum http_final_call final_data, void *user_data
+) {
+  ARG_UNUSED(final_data);
+  struct pigeon_https_token_ctx *ctx = user_data;
+
+  if (rsp->body_frag_start && rsp->body_frag_len && ctx->len + 1 < ctx->cap) {
+    size_t n = MIN(rsp->body_frag_len, ctx->cap - 1 - ctx->len);
+
+    memcpy(ctx->dst + ctx->len, rsp->body_frag_start, n);
+    ctx->len += n;
+    ctx->dst[ctx->len] = '\0';
+  }
+
+  return 0;
+}
+
+/* POST <endpoint>/token with an empty body. The reply has its own buffer, so the shadow just
+ * handed to the caller stays intact. */
+static int pigeon_https_token_request(
+    const char *token, char *body, size_t body_cap, uint16_t *status
+) {
+  int err = pigeon_https_parse_endpoint();
+
+  if (err) {
+    return err;
+  }
+
+  int sock = pigeon_https_connect(false);
+
+  if (sock < 0) {
+    return sock;
+  }
+
+  char url[PIGEON_HTTPS_PATH_MAX + sizeof("/token")];
+
+  snprintk(url, sizeof(url), "%s/token", pigeon_https_path);
+
+  char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
+
+  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", token);
+  const char *headers[] = {auth_header, "Content-Length: 0\r\n", NULL};
+
+  struct pigeon_https_token_ctx ctx = {.dst = body, .cap = body_cap, .len = 0};
+
+  body[0] = '\0';
+
+  struct http_request req = {
+      .method = HTTP_POST,
+      .url = url,
+      .host = pigeon_https_host,
+      .protocol = "HTTP/1.1",
+      .header_fields = headers,
+      .response = pigeon_https_token_response_cb,
+      .recv_buf = pigeon_https_recv_buf,
+      .recv_buf_len = sizeof(pigeon_https_recv_buf),
+  };
+
+  err = http_client_req(sock, &req, 10000, &ctx);
+  zsock_close(sock);
+
+  if (err < 0) {
+    return err;
+  }
+
+  *status = req.internal.response.http_status_code;
+
+  return *status == 0 ? -EIO : 0;
+}
+
+/* D18, plus a firmware target this image is not running: until the update's outcome is known,
+ * the image that comes next may hold only its baked token, which a rotation would retire. A
+ * resumed download needs the same target in the shadow, so this covers it too. */
+static enum pigeon_token_gate pigeon_https_token_gate(void) {
+  enum pigeon_token_gate gate = pigeon_token_gate_now();
+
+#if defined(CONFIG_PIGEON_FOTA)
+  if (gate == PIGEON_TOKEN_GATE_OPEN) {
+    /* The parse consumes its buffer, and the caller still reads the wire copy, which is larger:
+     * the decode held its text under this size, and a config that somehow is not cannot be
+     * read, so it holds the gate as an assigned one would. */
+    char config[PIGEON_HTTPS_CONFIG_MAX];
+    const char *nul = memchr(pigeon_https_shadow.target_config, '\0', sizeof(config));
+
+    if (!nul) {
+      return PIGEON_TOKEN_GATE_FIRMWARE_ASSIGNED;
+    }
+
+    size_t len = (size_t)(nul - pigeon_https_shadow.target_config);
+
+    memcpy(config, pigeon_https_shadow.target_config, len + 1);
+    if (pigeon_token_firmware_assigned(config, len, CONFIG_PIGEON_FOTA_CURRENT_VERSION)) {
+      gate = PIGEON_TOKEN_GATE_FIRMWARE_ASSIGNED;
+    }
+  }
+#endif
+
+  return gate;
+}
+#endif /* CONFIG_PIGEON_TOKEN_ROTATION */
 
 int pigeon_shadow_get(struct pigeon_shadow_doc *out) {
   if (!out) {
@@ -405,12 +635,24 @@ int pigeon_shadow_get(struct pigeon_shadow_doc *out) {
 
   (void)pigeon_transport_lock(K_FOREVER);
 
+#if defined(CONFIG_PIGEON_TOKEN_ROTATION)
+  /* Before the GET: a token proven here is the one the GET must present. */
+  pigeon_token_prove(pigeon_https_token_request);
+#endif
+
   int err = pigeon_shadow_get_locked(out);
+
+#if defined(CONFIG_PIGEON_TOKEN_ROTATION)
+  /* Never changes err: a failed check must not read as a failed poll. */
+  if (err == 0) {
+    pigeon_token_check(pigeon_https_token_request, pigeon_https_token_gate, k_uptime_get());
+  }
+#endif
 
   pigeon_transport_unlock();
 
   /* The lock covers the request and the decode, but out's config pointers
-   * alias pigeon_shadow_wire and escape it -- they stay valid only until
+   * alias pigeon_https_shadow and escape it -- they stay valid only until
    * the next call into this module, exactly as pigeon.h documents. A caller
    * that shares them with another thread must copy them out first. */
   return err;
@@ -495,8 +737,8 @@ static const struct http_parser_settings pigeon_https_header_cb = {
 /* The connector proper: the three device-facing operations and the shadow
  * decode behind them. Compiled out when this file is built ONLY to carry the
  * FOTA download for another connector (see the endpoint note at the top),
- * where the MQTT or NIDD connector defines these same hooks and the image
- * fetch is all that is wanted from here. */
+ * where that connector defines these same hooks and the image fetch is all
+ * that is wanted from here. */
 #define PIGEON_HTTPS_TELEMETRY_RETRY_AFTER_MAX_SEC 3600
 
 static int pigeon_transport_report_telemetry_locked(
@@ -508,7 +750,7 @@ static int pigeon_transport_report_telemetry_locked(
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -520,11 +762,11 @@ static int pigeon_transport_report_telemetry_locked(
 
   char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
 
-  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", CONFIG_PIGEON_TOKEN);
+  snprintk(
+      auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", pigeon_token_current()
+  );
   const char *headers[] = {auth_header, NULL};
 
-  pigeon_https_body_len = 0;
-  pigeon_https_body[0] = '\0';
   pigeon_https_retry_after.len = 0;
   pigeon_https_retry_after.capturing = false;
 
@@ -543,7 +785,7 @@ static int pigeon_transport_report_telemetry_locked(
       .content_type_value = "application/json",
       .payload = body,
       .payload_len = body_len,
-      .response = pigeon_https_response_cb,
+      .response = pigeon_https_body_cb,
       .recv_buf = pigeon_https_recv_buf,
       .recv_buf_len = sizeof(pigeon_https_recv_buf),
       .http_cb = &pigeon_https_header_cb,
@@ -625,7 +867,7 @@ static int pigeon_transport_upload_logs_locked(const uint8_t *data, size_t len) 
     return err;
   }
 
-  int sock = pigeon_https_connect();
+  int sock = pigeon_https_connect(false);
 
   if (sock < 0) {
     return sock;
@@ -637,11 +879,10 @@ static int pigeon_transport_upload_logs_locked(const uint8_t *data, size_t len) 
 
   char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
 
-  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", CONFIG_PIGEON_TOKEN);
+  snprintk(
+      auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", pigeon_token_current()
+  );
   const char *headers[] = {auth_header, NULL};
-
-  pigeon_https_body_len = 0;
-  pigeon_https_body[0] = '\0';
 
   /* Raw dictionary-mode binary chunk, not JSON -- unlike the telemetry/shadow
    * POSTs above, the payload here is whatever pigeon_log_backend.c drained
@@ -656,7 +897,7 @@ static int pigeon_transport_upload_logs_locked(const uint8_t *data, size_t len) 
       .content_type_value = "application/octet-stream",
       .payload = (const char *)data,
       .payload_len = len,
-      .response = pigeon_https_response_cb,
+      .response = pigeon_https_body_cb,
       .recv_buf = pigeon_https_recv_buf,
       .recv_buf_len = sizeof(pigeon_https_recv_buf),
   };
@@ -700,73 +941,11 @@ int pigeon_transport_upload_logs(const uint8_t *data, size_t len) {
 }
 
 static int pigeon_shadow_report_locked(int32_t current_version, const char *current_config) {
-  int err = pigeon_https_parse_endpoint();
+  uint16_t status;
 
-  if (err) {
-    return err;
-  }
-
-  int sock = pigeon_https_connect();
-
-  if (sock < 0) {
-    return sock;
-  }
-
-  char url[PIGEON_HTTPS_PATH_MAX + sizeof("/shadow")];
-
-  snprintk(url, sizeof(url), "%s/shadow", pigeon_https_path);
-
-  char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
-
-  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", CONFIG_PIGEON_TOKEN);
-  const char *headers[] = {auth_header, NULL};
-
-  /* current_config is embedded verbatim as a raw JSON object -- not a
-   * string value, so it must not be quote-escaped, only trusted to already be valid JSON
-   * (the caller's responsibility, see pigeon_shadow_doc's docs). The margin
-   * covers the fixed JSON framing plus an 11-char int32 (49 bytes). */
-  char body[PIGEON_HTTPS_CONFIG_MAX + 64];
-
-  snprintk(
-      body, sizeof(body), "{\"current_config\":%s,\"current_version\":%d}", current_config,
-      current_version
+  return pigeon_https_shadow_report_with(
+      &pigeon_https_connector_bufs, current_version, current_config, &status
   );
-
-  pigeon_https_body_len = 0;
-  pigeon_https_body[0] = '\0';
-
-  struct http_request req = {
-      .method = HTTP_POST,
-      .url = url,
-      .host = pigeon_https_host,
-      .protocol = "HTTP/1.1",
-      .header_fields = headers,
-      .content_type_value = "application/json",
-      .payload = body,
-      .payload_len = strlen(body),
-      .response = pigeon_https_response_cb,
-      .recv_buf = pigeon_https_recv_buf,
-      .recv_buf_len = sizeof(pigeon_https_recv_buf),
-  };
-
-  err = http_client_req(sock, &req, 10000, NULL);
-  zsock_close(sock);
-
-  if (err < 0) {
-    LOG_ERR("Shadow report POST request failed: %d", err);
-    return err;
-  }
-
-  uint16_t status = req.internal.response.http_status_code;
-
-  if (status < 200 || status >= 300) {
-    LOG_ERR(
-        "Shadow report POST returned HTTP %u %s", status, req.internal.response.http_status
-    );
-    return -EIO;
-  }
-
-  return 0;
 }
 
 int pigeon_shadow_report(int32_t current_version, const char *current_config) {
@@ -792,10 +971,7 @@ int pigeon_shadow_report(int32_t current_version, const char *current_config) {
 static uint8_t pigeon_https_fota_recv_buf[PIGEON_HTTPS_FOTA_RECV_BUF_LEN];
 
 /* Copies response body fragments straight into the caller's chunk buffer
- * (user_data), unlike pigeon_https_response_cb() above which accumulates
- * into the module-global pigeon_https_body -- that buffer is far too small
- * for a multi-KB firmware chunk, and reusing it here would race the
- * shadow/telemetry paths' use of the same static storage. */
+ * (user_data), which a binary chunk fills exactly. */
 struct pigeon_https_fota_ctx {
   uint8_t *dst;
   size_t dst_len;
@@ -823,6 +999,32 @@ static int pigeon_https_fota_response_cb(
   return 0;
 }
 
+/* The image fetch's connection, kept across chunks so that a download costs one lookup and one
+ * handshake rather than one of each per chunk, and the counts the done line reports. Touched only
+ * under the transport lock. */
+static int pigeon_https_fota_sock = -1;
+static uint32_t pigeon_https_fota_connects;
+static uint32_t pigeon_https_fota_chunks;
+
+static void pigeon_https_fota_close(void) {
+  if (pigeon_https_fota_sock >= 0) {
+    zsock_close(pigeon_https_fota_sock);
+    pigeon_https_fota_sock = -1;
+  }
+}
+
+/* A kept connection the server has since closed fails before any status line arrives: an
+ * empty answer, or a reset or broken pipe on the first send or read. A timeout is not one: it
+ * may be a stuck link, and redoing it would let one call wait out two timeouts. */
+static bool pigeon_https_fota_stale(int err, uint16_t status) {
+  if (status != 0) {
+    return false;
+  }
+
+  return err >= 0 || err == -ECONNRESET || err == -ECONNABORTED || err == -EPIPE ||
+         err == -ENOTCONN || err == -EBADF;
+}
+
 static int pigeon_transport_download_firmware_locked(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
     struct pigeon_http_result *res
@@ -833,19 +1035,15 @@ static int pigeon_transport_download_firmware_locked(
     return err;
   }
 
-  int sock = pigeon_https_connect();
-
-  if (sock < 0) {
-    return sock;
-  }
-
   char url[PIGEON_HTTPS_PATH_MAX + sizeof("/firmware")];
 
   snprintk(url, sizeof(url), "%s/firmware", pigeon_https_path);
 
   char auth_header[PIGEON_HTTPS_AUTH_HEADER_MAX];
 
-  snprintk(auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", CONFIG_PIGEON_TOKEN);
+  snprintk(
+      auth_header, sizeof(auth_header), "Authorization: Bearer %s\r\n", pigeon_token_current()
+  );
 
   /* Inclusive end byte, per RFC 7233 -- buf_len is always > 0 here (the
    * public wrapper rejects zero), so offset + buf_len - 1 never underflows. */
@@ -858,32 +1056,66 @@ static int pigeon_transport_download_firmware_locked(
 
   const char *headers[] = {auth_header, range_header, NULL};
 
-  struct pigeon_https_fota_ctx ctx = {.dst = buf, .dst_len = buf_len, .written = 0};
+  struct pigeon_https_fota_ctx ctx;
+  struct http_request req;
+  uint16_t status;
 
-  pigeon_https_retry_after.len = 0;
-  pigeon_https_retry_after.capturing = false;
+  /* At most twice: the second pass runs on a fresh connection, which is never stale. The redo
+   * spends none of the caller's chunk retries, since an idle close is normal on a kept
+   * connection and says nothing about the transfer. */
+  for (;;) {
+    bool reused = pigeon_https_fota_sock >= 0;
 
-  struct http_request req = {
-      .method = HTTP_GET,
-      .url = url,
-      .host = pigeon_https_host,
-      .protocol = "HTTP/1.1",
-      .header_fields = headers,
-      .response = pigeon_https_fota_response_cb,
-      .recv_buf = pigeon_https_fota_recv_buf,
-      .recv_buf_len = sizeof(pigeon_https_fota_recv_buf),
-      .http_cb = &pigeon_https_header_cb,
-  };
+    if (!reused) {
+      int sock = pigeon_https_connect(true);
 
-  /* Longer timeout than the control-plane requests above: this is a
-   * multi-KB binary body over a cellular link, not a small JSON reply. */
-  err = http_client_req(sock, &req, 30000, &ctx);
-  zsock_close(sock);
+      if (sock < 0) {
+        return sock;
+      }
+      pigeon_https_fota_sock = sock;
+      pigeon_https_fota_connects++;
+    }
+
+    ctx = (struct pigeon_https_fota_ctx){.dst = buf, .dst_len = buf_len, .written = 0};
+    pigeon_https_retry_after.len = 0;
+    pigeon_https_retry_after.capturing = false;
+
+    req = (struct http_request){
+        .method = HTTP_GET,
+        .url = url,
+        .host = pigeon_https_host,
+        .protocol = "HTTP/1.1",
+        .header_fields = headers,
+        .response = pigeon_https_fota_response_cb,
+        .recv_buf = pigeon_https_fota_recv_buf,
+        .recv_buf_len = sizeof(pigeon_https_fota_recv_buf),
+        .http_cb = &pigeon_https_header_cb,
+    };
+
+    /* Longer timeout than the control-plane requests above: this is a
+     * multi-KB binary body over a cellular link, not a small JSON reply. */
+    err = http_client_req(pigeon_https_fota_sock, &req, 30000, &ctx);
+    status = req.internal.response.http_status_code;
+
+    if (!reused || !pigeon_https_fota_stale(err, status)) {
+      break;
+    }
+
+    LOG_DBG("Firmware connection closed by the server (%d); reconnecting", err);
+    pigeon_https_fota_close();
+  }
+
+  /* Kept only after a whole 2xx answer the server means to follow with another and nothing
+   * read past it; any other ending can leave the stream mid-response or closing. */
+  if (err < 0 || (status != 206 && status != 200) ||
+      !http_should_keep_alive(&req.internal.parser) || req.data_len != 0) {
+    pigeon_https_fota_close();
+  }
 
   /* Recorded before the error check, not after: a request that fails late
    * may still have parsed a status line, and that status is the most
    * useful thing the caller can be told about the failure. */
-  res->status = req.internal.response.http_status_code;
+  res->status = status;
   res->retry_after_sec = pigeon_http_parse_retry_after(
       pigeon_https_retry_after.value, pigeon_https_retry_after.len,
       CONFIG_PIGEON_FOTA_RETRY_AFTER_MAX_SEC
@@ -893,8 +1125,6 @@ static int pigeon_transport_download_firmware_locked(
     LOG_ERR("Firmware chunk GET failed at offset %u: %d", (unsigned)offset, err);
     return err;
   }
-
-  uint16_t status = res->status;
 
   /* Rate limiting is not a failure of this download, it is the server
    * pacing it, so it gets an errno the caller can tell apart from one --
@@ -925,6 +1155,7 @@ static int pigeon_transport_download_firmware_locked(
     return -ENODATA;
   }
 
+  pigeon_https_fota_chunks++;
   *out_len = ctx.written;
   /* content_range.total, not cr_present, is what says whether a total came
    * back: cr_present is a transient parser flag, set when the Content-Range
@@ -960,10 +1191,10 @@ int pigeon_transport_download_firmware(
     res = &scratch;
   }
 
-  /* Per chunk, not per download: this path writes only the caller's buffer
-   * and its own recv buffer, but it still needs the endpoint parse and the
-   * device's single TLS handshake. Releasing between chunks lets shadow
-   * polling and log uploads continue during a long transfer. */
+  /* Per chunk, not per download, though the connection outlives the hold: the lock serializes
+   * handshakes and this module's state, and an established socket is neither. A hold is one
+   * request on the kept connection, or one connect and one request after a close, so shadow
+   * polling and the app's own traffic still get the lock between chunks of a long transfer. */
   (void)pigeon_transport_lock(K_FOREVER);
 
   int err =
@@ -973,5 +1204,83 @@ int pigeon_transport_download_firmware(
 
   return err;
 }
+
+void pigeon_transport_download_firmware_done(void) {
+  (void)pigeon_transport_lock(K_FOREVER);
+
+  pigeon_https_fota_close();
+
+  /* The one line that shows whether the connection held. WRN even when it did, since release
+   * builds keep only WRN and a missing line would read the same as a done call that never ran. */
+  if (pigeon_https_fota_connects > 0) {
+    LOG_WRN(
+        "FOTA: %u TLS connects for %u chunks", (unsigned)pigeon_https_fota_connects,
+        (unsigned)pigeon_https_fota_chunks
+    );
+  }
+  pigeon_https_fota_connects = 0;
+  pigeon_https_fota_chunks = 0;
+
+  pigeon_transport_unlock();
+}
+
+#if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
+/* Buffers whose every user holds the transport lock: the image fetch's parser buffer, and the
+ * CoAP GET's reassembly buffer and decode target. */
+static const struct pigeon_https_shadow_bufs pigeon_https_fallback_bufs = {
+    .recv = pigeon_https_fota_recv_buf,
+    .recv_len = sizeof(pigeon_https_fota_recv_buf),
+    .body = (char *)pigeon_coap_shadow_blocks,
+    .body_len = sizeof(pigeon_coap_shadow_blocks),
+    .wire = &pigeon_coap_shadow_wire,
+};
+
+/* A refusal, of the token by the platform (401) or of the request by the edge (403), reads as the
+ * CoAP connector's refusal of the PSK. */
+static int pigeon_https_fallback_err(int err, uint16_t status) {
+  return (err == -EIO && (status == 401 || status == 403)) ? -EACCES : err;
+}
+
+int pigeon_https_shadow_get(struct pigeon_shadow_doc *out) {
+  if (!out) {
+    return -EINVAL;
+  }
+
+  uint16_t status;
+
+  (void)pigeon_transport_lock(K_FOREVER);
+
+  /* Beside the DTLS socket and a kept image connection, the fallback's socket would be the third
+   * secure socket on a modem that allows three. The download reconnects at its next chunk. */
+  pigeon_https_fota_close();
+
+  int err = pigeon_https_shadow_get_with(&pigeon_https_fallback_bufs, out, &status);
+
+  pigeon_transport_unlock();
+
+  return pigeon_https_fallback_err(err, status);
+}
+
+int pigeon_https_shadow_report(int32_t current_version, const char *current_config) {
+  if (!current_config) {
+    return -EINVAL;
+  }
+
+  uint16_t status;
+
+  (void)pigeon_transport_lock(K_FOREVER);
+
+  /* As for the GET. */
+  pigeon_https_fota_close();
+
+  int err = pigeon_https_shadow_report_with(
+      &pigeon_https_fallback_bufs, current_version, current_config, &status
+  );
+
+  pigeon_transport_unlock();
+
+  return pigeon_https_fallback_err(err, status);
+}
+#endif /* CONFIG_PIGEON_COAP_HTTPS_SHADOW */
 
 #endif /* CONFIG_PIGEON_FOTA */

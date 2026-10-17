@@ -28,7 +28,9 @@ enum pigeon_connector_type {
  * pigeon_coap.c/pigeon_https.c is compiled in), so there is never more than
  * one live endpoint/token pair to configure. On CoAP builds the token may
  * be empty: the PSK handshake authenticates the device, and requests carry
- * no in-band token.
+ * no in-band token. Under CONFIG_PIGEON_TOKEN_ROTATION, CONFIG_PIGEON_TOKEN is
+ * only the first-boot token; the library replaces it at the platform's
+ * request and keeps the current one in settings.
  */
 
 /*
@@ -334,6 +336,19 @@ int pigeon_shadow_flush(void);
  * library does not parse it, see pigeon_shadow_doc); call pigeon_shadow_report()
  * afterwards to confirm what was applied.
  *
+ * Under CONFIG_PIGEON_TOKEN_ROTATION this call also carries token rotation:
+ * before the GET it proves a token received earlier, and after a successful
+ * GET, once per boot and every 24 h, it asks POST <endpoint>/token whether
+ * rotation is due. That adds a request a day, and up to two more on the day
+ * a token rotates. None of it changes the return value. A check is deferred
+ * while the running image is unconfirmed, a download runs, an update is
+ * staged, or (with CONFIG_PIGEON_FOTA) the target's "firmware" object names
+ * a version other than CONFIG_PIGEON_FOTA_CURRENT_VERSION, so an application
+ * that confirms its image only after some later success still rotates at the
+ * next poll after confirming, and an image about to be installed is never
+ * left holding only a token the rotation retired. That "firmware" check is
+ * the one place the library reads target_config.
+ *
  * On CONFIG_PIGEON_CONNECTOR_MQTT nothing is fetched: the broker publishes
  * the pigeon's target shadow as a retained message and this call serves
  * whatever arrived last, so a polling loop written against the other
@@ -353,12 +368,36 @@ int pigeon_shadow_flush(void);
  * of current_version while that report awaits confirmation), and updated_at
  * is 0.
  *
+ * On CONFIG_PIGEON_CONNECTOR_COAP, -EACCES means the platform refused this
+ * device's credentials or identity (a handshake refused with an alert, or a
+ * 4.01 or 4.03 answer); every CoAP request, this one included, then returns
+ * -EACCES without a radio access for CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC,
+ * twice as long after each refusal that follows, at most
+ * CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC.
+ * Over DTLS/UDP the shadow arrives in blocks of at most
+ * CONFIG_PIGEON_COAP_BLOCK2_SIZE, one exchange each: -EAGAIN means it changed
+ * between two of them (another call reads the new one), -EBADMSG also means a
+ * block went missing or came back short, or the terminator answered in blocks
+ * smaller than CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE, -ETIMEDOUT also means the
+ * blocks took longer than CONFIG_PIGEON_COAP_SHADOW_GET_BUDGET_SEC, and
+ * -EMSGSIZE also means the whole document is larger than the config cap
+ * allows, or that one answer was larger than the block asked for (a server
+ * that ignores Block2 still works while the shadow fits one block).
+ *
  * target_config/current_config point into a static buffer owned by the
- * connector compiled in: valid only until the next call. On NIDD,
- * current_config is valid only until the next pigeon_shadow_report().
+ * connector compiled in: valid only until the next call, and on CoAP until
+ * the next pigeon_https_shadow_get(), which rewrites that buffer even when it
+ * fails. On NIDD, current_config is valid only until the next
+ * pigeon_shadow_report().
  *
  * @param out Filled with the fetched shadow on success.
- * @return 0 on success, negative error code on transport/parse failure.
+ * @return 0 on success, negative error code on transport/parse failure:
+ *         -EMSGSIZE when a config, unescaped, is CONFIG_PIGEON_SHADOW_CONFIG_MAX
+ *         bytes or more, and -EBADMSG when the document lacks a field. A
+ *         config whose escaped form is a quarter or more over that cap fails
+ *         the parse itself, with the parser's -EINVAL, whatever its own length.
+ *         On HTTPS, -EMSGSIZE also means a body larger than the largest
+ *         document that cap allows, which is refused rather than decoded cut.
  */
 int pigeon_shadow_get(struct pigeon_shadow_doc *out);
 
@@ -375,6 +414,13 @@ int pigeon_shadow_get(struct pigeon_shadow_doc *out);
  * pigeon_shadow_doc's docs on why the platform doesn't just re-derive this
  * from target_version itself). current_config is a caller-owned raw JSON
  * object string, not parsed or validated by this library.
+ *
+ * On the HTTPS, CoAP and MQTT connectors, -EMSGSIZE means current_config is
+ * CONFIG_PIGEON_SHADOW_CONFIG_MAX bytes or more, or that escaped, as every
+ * later shadow carries it back, it would be a quarter or more over that cap
+ * (quotes and backslashes cost a byte each), which no later
+ * pigeon_shadow_get() could decode; it is refused before anything is sent. On
+ * CoAP, -EACCES has the meaning pigeon_shadow_get() gives it.
  *
  * On CONFIG_PIGEON_CONNECTOR_NIDD this sends one SHADOW_REPORT frame and waits
  * up to CONFIG_PIGEON_NIDD_REPLY_WAIT_SEC for the platform to confirm it.
@@ -393,6 +439,49 @@ int pigeon_shadow_get(struct pigeon_shadow_doc *out);
  * @return 0 on success, negative error code on transport/auth failure.
  */
 int pigeon_shadow_report(int32_t current_version, const char *current_config);
+
+#if defined(CONFIG_PIGEON_COAP_HTTPS_SHADOW)
+/**
+ * @brief Fetch the shadow over HTTPS on a CoAP build whose CoAP path is down.
+ *
+ * Issues GET <CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT>/shadow with the bearer
+ * CONFIG_PIGEON_TOKEN and fills out as pigeon_shadow_get() does: the same
+ * document and decode, with the configs in the same static buffer, valid until
+ * the next shadow GET on either path, failed or not. Waits for the transport
+ * lock as pigeon_shadow_get() does. When to call this instead is the
+ * application's decision; the library keeps no state for it. Closes a firmware
+ * download's kept connection first, so a download running on another thread
+ * reconnects at its next chunk, and that reconnect counts in its connect line.
+ * Only declared with CONFIG_PIGEON_COAP_HTTPS_SHADOW.
+ *
+ * @param out Filled with the fetched shadow on success.
+ * @return 0 on success; -EACCES on a 401 (the platform refused the token) or
+ *         a 403 (the edge refused the request; the platform answers a refused
+ *         token 401); -EIO on any other status but 200; -EMSGSIZE when
+ *         the body is larger than the largest document the config cap allows
+ *         (refused, never decoded cut) or a config is over the cap, and
+ *         -EBADMSG, as pigeon_shadow_get() gives them; another negative code
+ *         when the connection or the parse fails.
+ */
+int pigeon_https_shadow_get(struct pigeon_shadow_doc *out);
+
+/**
+ * @brief Report the applied shadow config over HTTPS on a CoAP build.
+ *
+ * Issues POST <CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT>/shadow with the bearer
+ * CONFIG_PIGEON_TOKEN and the body pigeon_shadow_report() sends. The ack for a
+ * shadow read by pigeon_https_shadow_get(). Closes a download's kept
+ * connection as pigeon_https_shadow_get() does. Only declared with
+ * CONFIG_PIGEON_COAP_HTTPS_SHADOW.
+ *
+ * @param current_version The target_version that was just applied.
+ * @param current_config Raw JSON object string describing the applied config.
+ * @return 0 on a 2xx; -EMSGSIZE as pigeon_shadow_report() gives it, before
+ *         anything is sent; -EACCES on 401 or 403, as for the GET; -EIO on
+ *         any other status; another negative code when the connection fails.
+ */
+int pigeon_https_shadow_report(int32_t current_version, const char *current_config);
+#endif /* CONFIG_PIGEON_COAP_HTTPS_SHADOW */
 
 #define PIGEON_FOTA_VERSION_MAX 32
 #define PIGEON_FOTA_SHA256_HEX_LEN 64
@@ -432,7 +521,9 @@ bool pigeon_fota_update_available(const struct pigeon_fota_info *info);
  * @brief Download, flash, and verify the firmware image info describes.
  *
  * Issues chunked device-authed HTTP Range GETs (CONFIG_PIGEON_FOTA_CHUNK_SIZE
- * bytes at a time) against <CONFIG_PIGEON_ENDPOINT>/firmware, writing each
+ * bytes at a time) against <CONFIG_PIGEON_ENDPOINT>/firmware, or
+ * <CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT>/firmware on the MQTT, CoAP and NIDD
+ * connectors, whose endpoint serves no firmware, writing each
  * chunk straight into MCUboot's secondary slot via Zephyr's dfu_target/
  * flash_img as it arrives -- the image is never held whole in RAM.
  * Verifies the downloaded byte count against info->size and a streamed
@@ -452,6 +543,13 @@ bool pigeon_fota_update_available(const struct pigeon_fota_info *info);
  * that the bootloader will accept it, so convergence belongs to whichever
  * image comes up and finds its own version matching the target.
  *
+ * Under CONFIG_PIGEON_TOKEN_ROTATION, returns -EBUSY without touching flash
+ * or the network while a newly received token awaits its proof: an unproven
+ * token can be refused mid-download. The proof runs before the next
+ * pigeon_shadow_get(), so a later call goes ahead. pigeon_fota_token_pending()
+ * tells a caller that budgets its attempts in advance, so the refusal costs it
+ * nothing.
+ *
  * Not safe to call concurrently with itself. Individual chunks are
  * retried in place rather than ending the transfer, and an HTTP 429 is
  * waited out on the server's own Retry-After rather than counted as a
@@ -469,6 +567,17 @@ bool pigeon_fota_update_available(const struct pigeon_fota_info *info);
  * @return 0 on success, negative errno on failure.
  */
 int pigeon_fota_apply(const struct pigeon_fota_info *info);
+
+/**
+ * @brief Whether pigeon_fota_apply() would return -EBUSY now.
+ *
+ * True only under CONFIG_PIGEON_TOKEN_ROTATION, while a newly received
+ * device token awaits its proof. An application that charges a download
+ * attempt before calling pigeon_fota_apply() checks this first, so a hold
+ * that downloads nothing does not spend its budget. Call it from the thread
+ * that calls pigeon_shadow_get(), where the proof runs.
+ */
+bool pigeon_fota_token_pending(void);
 
 /**
  * @brief Permanently confirm the currently running image, once healthy.

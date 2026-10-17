@@ -1,20 +1,21 @@
 #include <errno.h>
 #include <pigeon.h>
 #include <string.h>
-#include <zephyr/data/json.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/coap.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
 #include "pigeon_coap_internal.h"
 #include "pigeon_internal.h"
 #include "pigeon_psk.h"
+#include "pigeon_shadow_wire.h"
 
 LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
-/* The transport determines the endpoint scheme: RFC 8323 TLS/TCP endpoints
- * are coaps+tcp://, RFC 7252 DTLS/UDP endpoints are coaps://. Both default
- * to port 5684 (RFC 8323 sec 8.4 gives coaps+tcp the same default as
+/* The transport determines the endpoint scheme: RFC 7252 DTLS/UDP endpoints, the default
+ * transport and what the platform mints, are coaps://; RFC 8323 TLS/TCP endpoints are
+ * coaps+tcp://. Both default to port 5684 (RFC 8323 sec 8.4 gives coaps+tcp the same default as
  * coaps). */
 #if defined(CONFIG_PIGEON_COAP_TRANSPORT_UDP)
 #define PIGEON_COAP_SCHEME "coaps"
@@ -23,6 +24,20 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 #endif
 #define PIGEON_COAP_DEFAULT_PORT "5684"
 
+/* A literal endpoint naming the other transport is a build error where the compiler folds a
+ * string comparison (GCC and Clang do); pigeon_coap_parse_endpoint() still checks at first use
+ * elsewhere. An empty endpoint is an unprovisioned build and stays legal. */
+#if defined(__GNUC__)
+BUILD_ASSERT(
+    sizeof(CONFIG_PIGEON_ENDPOINT) == 1 ||
+        __builtin_strncmp(
+            CONFIG_PIGEON_ENDPOINT, PIGEON_COAP_SCHEME "://", sizeof(PIGEON_COAP_SCHEME "://") - 1
+        ) == 0,
+    "CONFIG_PIGEON_ENDPOINT must start with " PIGEON_COAP_SCHEME
+    "://, the scheme of the CoAP transport this build selected"
+);
+#endif
+
 char pigeon_coap_host[PIGEON_COAP_HOST_MAX];
 char pigeon_coap_port[PIGEON_COAP_PORT_MAX];
 char pigeon_coap_path[PIGEON_COAP_PATH_MAX];
@@ -30,38 +45,43 @@ static bool pigeon_coap_endpoint_parsed;
 
 static bool pigeon_coap_psk_registered;
 
-/* Wire shape of the JSON payload a shadow GET returns (mirrors
- * capsules::PigeonShadow; see pigeon_shadow_doc in pigeon.h and the matching
- * copy of this in pigeon_https.c). target_config/current_config are
- * themselves JSON objects serialized as a string on the wire (e.g.
- * "target_config":"{\"log\":true}") -- JSON_TOK_STRING would hand back a
- * raw, still-escaped pointer into the response buffer ('{\"log\":true}' is
- * not valid JSON, so the app's own json_obj_parse() on target_config would
- * fail downstream regardless of which keys/values it held).
- * JSON_TOK_STRING_BUF actually unescapes into a fixed-size buffer
- * instead, so these are plain arrays (not pointers) and
- * this whole struct is a static instance (not a local), decoded into
- * directly -- pigeon_shadow_doc's target_config/current_config pointers
- * (see pigeon_shadow_get() below) alias straight into it, which is what
- * keeps them valid "until the next call" as pigeon.h documents, without a
- * separate copy-out step. */
-struct pigeon_coap_shadow_wire {
-  int32_t target_version;
-  int32_t current_version;
-  char target_config[PIGEON_COAP_CONFIG_MAX];
-  char current_config[PIGEON_COAP_CONFIG_MAX];
-  int64_t updated_at;
-};
+/* Decoded into here, so the pointers pigeon_shadow_get() hands out stay valid until the next
+ * shadow GET, this module's or the HTTPS fallback's, as pigeon.h documents. */
+struct pigeon_shadow_wire pigeon_coap_shadow_wire;
 
-static struct pigeon_coap_shadow_wire pigeon_coap_shadow_wire;
+/* A block-wise shadow response, reassembled. No larger than the largest document the config cap
+ * allows, so a terminator cannot make the device hold more. Dead once the GET has decoded it into
+ * pigeon_coap_shadow_wire, so the shadow report builds its body here, under the same lock, and the
+ * HTTPS fallback reads and builds its own bodies here too. */
+uint8_t pigeon_coap_shadow_blocks[PIGEON_SHADOW_DOC_MAX];
 
-static const struct json_obj_descr pigeon_coap_shadow_wire_descr[] = {
-    JSON_OBJ_DESCR_PRIM(struct pigeon_coap_shadow_wire, target_version, JSON_TOK_NUMBER),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_coap_shadow_wire, current_version, JSON_TOK_NUMBER),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_coap_shadow_wire, target_config, JSON_TOK_STRING_BUF),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_coap_shadow_wire, current_config, JSON_TOK_STRING_BUF),
-    JSON_OBJ_DESCR_PRIM(struct pigeon_coap_shadow_wire, updated_at, JSON_TOK_INT64),
-};
+BUILD_ASSERT(PIGEON_SHADOW_DOC_MAX >= PIGEON_COAP_REPORT_BODY_MAX);
+
+#if defined(CONFIG_PIGEON_COAP_BLOCK2_SIZE)
+BUILD_ASSERT(
+    (CONFIG_PIGEON_COAP_BLOCK2_SIZE & (CONFIG_PIGEON_COAP_BLOCK2_SIZE - 1)) == 0,
+    "CONFIG_PIGEON_COAP_BLOCK2_SIZE must be 16, 32, 64, 128, 256, 512 or 1024"
+);
+/* RFC 7959 sec 2.2: a block of 2^(szx + 4) bytes. */
+#define PIGEON_COAP_BLOCK2_SZX ((uint32_t)LOG2(CONFIG_PIGEON_COAP_BLOCK2_SIZE) - 4U)
+#endif
+
+BUILD_ASSERT(
+    (CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE & (CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE - 1)) == 0,
+    "CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE must be 16, 32, 64, 128, 256, 512 or 1024"
+);
+#if defined(CONFIG_PIGEON_COAP_BLOCK2_SIZE)
+BUILD_ASSERT(
+    CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE <= CONFIG_PIGEON_COAP_BLOCK2_SIZE,
+    "CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE must not exceed CONFIG_PIGEON_COAP_BLOCK2_SIZE"
+);
+#endif
+#define PIGEON_COAP_BLOCK2_MIN_SZX ((uint32_t)LOG2(CONFIG_PIGEON_COAP_BLOCK2_MIN_SIZE) - 4U)
+
+/* RFC 7959 sec 2.2's Block option value: num << 4 | m << 3 | szx. */
+#define PIGEON_COAP_BLOCK_NUM(v) ((v) >> 4)
+#define PIGEON_COAP_BLOCK_MORE(v) (((v) & 0x08U) != 0)
+#define PIGEON_COAP_BLOCK_SZX(v) ((v) & 0x07U)
 
 int pigeon_coap_parse_endpoint(void) {
   if (pigeon_coap_endpoint_parsed) {
@@ -232,9 +252,15 @@ int pigeon_coap_append_request_options(
     }
   }
 
-  /* Block1 (27) goes on after Content-Format (12): options must be appended
-   * in ascending option number, and a payload-less block would be
-   * meaningless anyway. */
+  /* Block2 (23) and Block1 (27) go on after Content-Format (12): options must be appended in
+   * ascending option number. */
+  if (opts && opts->has_block2) {
+    err = coap_append_option_int(cpkt, COAP_OPTION_BLOCK2, opts->block2);
+    if (err) {
+      return err;
+    }
+  }
+
   if (opts && opts->block1) {
     return coap_append_block1_option(cpkt, opts->block1);
   }
@@ -242,46 +268,315 @@ int pigeon_coap_append_request_options(
   return 0;
 }
 
-static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
-  uint8_t rsp_code;
-  const uint8_t *payload;
-  size_t payload_len;
-  int err = pigeon_coap_transport_exchange(
-      COAP_METHOD_GET, "shadow", NULL, 0, NULL, &rsp_code, &payload, &payload_len
+/* An extended option delta or length (RFC 7252 sec 3.1): 13 and 14 take one and two more bytes,
+ * 15 is reserved. */
+static int pigeon_coap_read_ext(
+    const uint8_t *body, size_t len, size_t *off, uint8_t nibble, uint32_t *out
+) {
+  if (nibble < 13) {
+    *out = nibble;
+  } else if (nibble == 13 && len - *off >= 1) {
+    *out = 13U + body[*off];
+    *off += 1;
+  } else if (nibble == 14 && len - *off >= 2) {
+    *out = 269U + sys_get_be16(&body[*off]);
+    *off += 2;
+  } else {
+    return -EBADMSG;
+  }
+
+  return 0;
+}
+
+/* A uint option (RFC 7252 sec 3.2): big-endian, leading zeros dropped. Block2 and Size2 both
+ * fit four bytes. */
+static int pigeon_coap_read_uint(const uint8_t *val, uint32_t len, uint32_t *out) {
+  if (len > sizeof(*out)) {
+    return -EBADMSG;
+  }
+
+  *out = 0;
+  for (uint32_t i = 0; i < len; i++) {
+    *out = (*out << 8) | val[i];
+  }
+
+  return 0;
+}
+
+int pigeon_coap_read_body(
+    uint8_t code, const uint8_t *body, size_t len, struct pigeon_coap_rsp *rsp
+) {
+  size_t off = 0;
+  uint32_t number = 0;
+
+  memset(rsp, 0, sizeof(*rsp));
+  rsp->code = code;
+
+  while (off < len) {
+    uint8_t head = body[off++];
+
+    if (head == 0xFF) {
+      /* RFC 7252 sec 3: a marker with no payload after it is a format error. */
+      if (off == len) {
+        return -EBADMSG;
+      }
+      rsp->payload = body + off;
+      rsp->payload_len = len - off;
+      return 0;
+    }
+
+    uint32_t delta;
+    uint32_t opt_len;
+
+    if (pigeon_coap_read_ext(body, len, &off, head >> 4, &delta) ||
+        pigeon_coap_read_ext(body, len, &off, head & 0x0F, &opt_len) || opt_len > len - off) {
+      return -EBADMSG;
+    }
+
+    const uint8_t *val = body + off;
+    int err = 0;
+
+    off += opt_len;
+    number += delta;
+
+    switch (number) {
+      case COAP_OPTION_ETAG:
+        if (opt_len == 0 || opt_len > sizeof(rsp->etag)) {
+          return -EBADMSG;
+        }
+        memcpy(rsp->etag, val, opt_len);
+        rsp->etag_len = (uint8_t)opt_len;
+        break;
+      case COAP_OPTION_BLOCK2:
+        /* RFC 7959 sec 2.2: zero to three bytes. */
+        err = opt_len > 3 ? -EBADMSG : pigeon_coap_read_uint(val, opt_len, &rsp->block2);
+        rsp->has_block2 = true;
+        break;
+      case COAP_OPTION_BLOCK1:
+        /* Echoed on the log upload's answers, and not read. */
+        err = opt_len > 3 ? -EBADMSG : 0;
+        break;
+      case COAP_OPTION_SIZE2:
+        err = pigeon_coap_read_uint(val, opt_len, &rsp->size2);
+        rsp->has_size2 = true;
+        break;
+      default:
+        /* RFC 7252 sec 5.4.1: a critical option, odd-numbered, that this client does not know
+         * makes the response unusable. */
+        err = (number & 1) ? -EBADMSG : 0;
+        break;
+    }
+
+    if (err) {
+      return err;
+    }
+  }
+
+  return 0;
+}
+
+int pigeon_coap_read_packet(const struct coap_packet *pkt, struct pigeon_coap_rsp *rsp) {
+  return pigeon_coap_read_body(
+      coap_header_get_code(pkt), pkt->data + pkt->hdr_len, pkt->offset - pkt->hdr_len, rsp
   );
+}
 
-  if (err) {
-    return err;
+BUILD_ASSERT(
+    CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC <= CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC,
+    "CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC must not exceed CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC"
+);
+
+/* Uptime until which every request answers -EACCES with no radio access, once the platform has
+ * refused this device's credentials or identity. Written under the transport lock, as is the
+ * count of refusals since the platform last answered otherwise. */
+static int64_t pigeon_coap_auth_hold_until;
+static uint8_t pigeon_coap_auth_refusals;
+
+/* The first hold, doubled for each refusal after it, at most the ceiling. */
+static int64_t pigeon_coap_auth_hold_ms(void) {
+  const int64_t ceiling = (int64_t)CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC * MSEC_PER_SEC;
+  int64_t hold = (int64_t)CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC * MSEC_PER_SEC;
+
+  for (uint8_t i = 1; i < pigeon_coap_auth_refusals && hold < ceiling; i++) {
+    hold *= 2;
   }
 
-  if ((rsp_code >> 5) != 2) {
-    LOG_ERR("Shadow GET returned CoAP %u.%02u", rsp_code >> 5, rsp_code & 0x1F);
-    return -EIO;
+  return MIN(hold, ceiling);
+}
+
+/* Every request goes through here. A refusal that names the credentials or the identity answers
+ * the same to every retry until something changes off the device (a re-provisioned PSK, a
+ * refreshed token, an undeleted pigeon), so retrying at the application's cadence only spends
+ * radio and the terminator's patience: hold off instead, as the MQTT connector does. The same
+ * refusal can come from an outage that ends on its own, so the hold starts short and grows. */
+static int pigeon_coap_exchange(
+    uint8_t code, const char *leaf, const uint8_t *payload, size_t payload_len,
+    const struct pigeon_coap_req_opts *opts, struct pigeon_coap_rsp *rsp
+) {
+  if (k_uptime_get() < pigeon_coap_auth_hold_until) {
+    return -EACCES;
   }
 
-  if (!payload || payload_len == 0) {
+  int err = pigeon_coap_transport_exchange(code, leaf, payload, payload_len, opts, rsp);
+
+  if (err == PIGEON_COAP_HANDSHAKE_REFUSED ||
+      (err == 0 && (rsp->code == COAP_RESPONSE_CODE_UNAUTHORIZED ||
+                    rsp->code == COAP_RESPONSE_CODE_FORBIDDEN))) {
+    if (pigeon_coap_auth_refusals < UINT8_MAX) {
+      pigeon_coap_auth_refusals++;
+    }
+
+    int64_t hold_ms = pigeon_coap_auth_hold_ms();
+
+    LOG_ERR(
+        "Platform refused this device's credentials (%s); holding every CoAP request for %d s",
+        err ? "handshake" : (rsp->code == COAP_RESPONSE_CODE_UNAUTHORIZED ? "4.01" : "4.03"),
+        (int)(hold_ms / MSEC_PER_SEC)
+    );
+    pigeon_coap_auth_hold_until = k_uptime_get() + hold_ms;
+    return -EACCES;
+  }
+
+  if (err == 0) {
+    pigeon_coap_auth_refusals = 0;
+  }
+
+  return err;
+}
+
+static int pigeon_shadow_get_locked(struct pigeon_shadow_doc *out) {
+  struct pigeon_coap_req_opts opts = {0};
+  struct pigeon_coap_rsp rsp;
+  /* What block 0 said, which every later block must agree with. */
+  uint8_t etag[PIGEON_COAP_ETAG_MAX];
+  uint8_t etag_len = 0;
+  bool has_size2 = false;
+  uint32_t size2 = 0;
+  uint32_t szx = 0;
+  uint32_t num = 0;
+  size_t len = 0;
+  /* The terminator picks the block size and so the number of exchanges, all under the lock. */
+  int64_t deadline =
+      k_uptime_get() + (int64_t)CONFIG_PIGEON_COAP_SHADOW_GET_BUDGET_SEC * MSEC_PER_SEC;
+
+#if defined(CONFIG_PIGEON_COAP_BLOCK2_SIZE)
+  /* Asked for on the first request, so the terminator never sends the whole document in one
+   * datagram the link cannot carry. */
+  opts.has_block2 = true;
+  opts.block2 = PIGEON_COAP_BLOCK2_SZX;
+#endif
+
+  for (;;) {
+    if (num > 0 && k_uptime_get() >= deadline) {
+      LOG_WRN("Shadow GET abandoned at block %u: budget spent", num);
+      return -ETIMEDOUT;
+    }
+
+    int err = pigeon_coap_exchange(COAP_METHOD_GET, "shadow", NULL, 0, &opts, &rsp);
+
+    if (err) {
+      return err;
+    }
+
+    if ((rsp.code >> 5) != 2) {
+      LOG_ERR("Shadow GET returned CoAP %u.%02u", rsp.code >> 5, rsp.code & 0x1F);
+      return -EIO;
+    }
+
+    if (!rsp.has_block2) {
+      if (num > 0) {
+        LOG_ERR("Shadow block %u came back without Block2", num);
+        return -EBADMSG;
+      }
+
+      if (!rsp.payload) {
+        LOG_ERR("Shadow GET returned no payload");
+        return -ENODATA;
+      }
+
+      /* The whole document in one response. It sits in the transport's static response buffer,
+       * which the next exchange overwrites anyway, so the parse may rewrite it. */
+      return pigeon_shadow_wire_decode(
+          (char *)rsp.payload, rsp.payload_len, &pigeon_coap_shadow_wire, out
+      );
+    }
+
+    uint32_t got = PIGEON_COAP_BLOCK_SZX(rsp.block2);
+
+    if (num == 0) {
+      /* A server may answer in smaller blocks than asked, never larger (RFC 7959 sec 2.4), and
+       * below the floor the exchanges are not worth it; 7 is RFC 8323's BERT, which this client
+       * does not offer. */
+      if (PIGEON_COAP_BLOCK_NUM(rsp.block2) != 0 || got == 7 || got < PIGEON_COAP_BLOCK2_MIN_SZX ||
+          (opts.has_block2 && got > PIGEON_COAP_BLOCK_SZX(opts.block2))) {
+        LOG_ERR("Shadow GET answered with Block2 0x%x", rsp.block2);
+        return -EBADMSG;
+      }
+
+      szx = got;
+      etag_len = rsp.etag_len;
+      memcpy(etag, rsp.etag, etag_len);
+      has_size2 = rsp.has_size2;
+      size2 = rsp.size2;
+
+      if (has_size2 && size2 > sizeof(pigeon_coap_shadow_blocks)) {
+        LOG_ERR("Shadow of %u bytes does not fit (see CONFIG_PIGEON_SHADOW_CONFIG_MAX)", size2);
+        return -EMSGSIZE;
+      }
+    } else if (PIGEON_COAP_BLOCK_NUM(rsp.block2) != num || got != szx) {
+      LOG_ERR("Shadow block %u answered with Block2 0x%x", num, rsp.block2);
+      return -EBADMSG;
+    } else if (rsp.etag_len != etag_len || memcmp(rsp.etag, etag, etag_len) != 0) {
+      LOG_WRN("Shadow changed between blocks");
+      return -EAGAIN;
+    }
+
+    size_t block_len = (size_t)1 << (szx + 4);
+
+    /* Every block but the last is full (RFC 7959 sec 2.2), so a short one lost bytes. */
+    if (rsp.payload_len > block_len ||
+        (PIGEON_COAP_BLOCK_MORE(rsp.block2) && rsp.payload_len != block_len)) {
+      LOG_ERR("Shadow block %u carries %u bytes", num, (unsigned)rsp.payload_len);
+      return -EBADMSG;
+    }
+
+    if (rsp.payload_len > sizeof(pigeon_coap_shadow_blocks) - len) {
+      LOG_ERR("Shadow does not fit (see CONFIG_PIGEON_SHADOW_CONFIG_MAX)");
+      return -EMSGSIZE;
+    }
+
+    if (rsp.payload_len) {
+      memcpy(pigeon_coap_shadow_blocks + len, rsp.payload, rsp.payload_len);
+      len += rsp.payload_len;
+    }
+
+    if (!PIGEON_COAP_BLOCK_MORE(rsp.block2)) {
+      break;
+    }
+
+    num++;
+    opts.has_block2 = true;
+    opts.block2 = (num << 4) | szx;
+  }
+
+  /* loft tags every block with an ETag of the whole document, so the ETag check above catches a
+   * change between blocks. From a server that sends none, a change of length shows only here and
+   * one that kept its length not at all; capsules::PigeonShadow puts both versions ahead of both
+   * configs, so a torn config arrives under the older target_version, which the next poll reads
+   * as unapplied and fetches again. */
+  if (has_size2 && len != size2) {
+    LOG_WRN("Shadow changed between blocks (%u of %u bytes)", (unsigned)len, size2);
+    return -EAGAIN;
+  }
+
+  if (len == 0) {
     LOG_ERR("Shadow GET returned no payload");
     return -ENODATA;
   }
 
-  int64_t decoded = json_obj_parse(
-      (char *)payload, payload_len, pigeon_coap_shadow_wire_descr,
-      ARRAY_SIZE(pigeon_coap_shadow_wire_descr), &pigeon_coap_shadow_wire
+  return pigeon_shadow_wire_decode(
+      (char *)pigeon_coap_shadow_blocks, len, &pigeon_coap_shadow_wire, out
   );
-
-  /* All 5 descriptor fields must decode: bits 0-4 set (0x1F). */
-  if (decoded < 0 || (decoded & 0x1F) != 0x1F) {
-    LOG_ERR("Failed to parse shadow response JSON (decoded=%lld)", decoded);
-    return decoded < 0 ? (int)decoded : -EBADMSG;
-  }
-
-  out->target_version = pigeon_coap_shadow_wire.target_version;
-  out->current_version = pigeon_coap_shadow_wire.current_version;
-  out->target_config = pigeon_coap_shadow_wire.target_config;
-  out->current_config = pigeon_coap_shadow_wire.current_config;
-  out->updated_at = pigeon_coap_shadow_wire.updated_at;
-
-  return 0;
 }
 
 int pigeon_shadow_get(struct pigeon_shadow_doc *out) {
@@ -297,33 +592,30 @@ int pigeon_shadow_get(struct pigeon_shadow_doc *out) {
 
   /* The lock covers the exchange and the decode, but out's config pointers
    * alias pigeon_coap_shadow_wire and escape it -- they stay valid only
-   * until the next call into this module, exactly as pigeon.h documents and
-   * exactly as pigeon_https.c's equivalent behaves. A caller that shares
-   * them with another thread must copy them out first. */
+   * until the next call here or to pigeon_https_shadow_get(), which decodes
+   * into the same struct, as pigeon.h documents. A caller that shares them
+   * with another thread must copy them out first. */
   return err;
 }
 
 static int pigeon_transport_report_telemetry_locked(const char *body, size_t body_len) {
   /* body arrives pre-escaped and pre-framed (one flat JSON object of every
    * pending key, at most PIGEON_TELEMETRY_BODY_MAX bytes) from
-   * pigeon_core.c's pigeon_telemetry_flush(). PIGEON_COAP_MSG_MAX is sized
+   * pigeon_core.c's pigeon_telemetry_flush(). PIGEON_COAP_REQ_MAX is sized
    * off PIGEON_TELEMETRY_BODY_MAX (see pigeon_coap_internal.h) so a full
    * batch always fits the frame; coap_packet_append_payload()'s own bounds
    * check remains the safe failure path regardless. */
-  uint8_t rsp_code;
-  const uint8_t *payload;
-  size_t payload_len;
-  int err = pigeon_coap_transport_exchange(
-      COAP_METHOD_POST, "telemetry", (const uint8_t *)body, body_len, NULL, &rsp_code, &payload,
-      &payload_len
+  struct pigeon_coap_rsp rsp;
+  int err = pigeon_coap_exchange(
+      COAP_METHOD_POST, "telemetry", (const uint8_t *)body, body_len, NULL, &rsp
   );
 
   if (err) {
     return err;
   }
 
-  if ((rsp_code >> 5) != 2) {
-    LOG_ERR("Telemetry report POST returned CoAP %u.%02u", rsp_code >> 5, rsp_code & 0x1F);
+  if ((rsp.code >> 5) != 2) {
+    LOG_ERR("Telemetry report POST returned CoAP %u.%02u", rsp.code >> 5, rsp.code & 0x1F);
     return -EIO;
   }
 
@@ -359,29 +651,42 @@ int pigeon_transport_report_telemetry(
 static int pigeon_shadow_report_locked(int32_t current_version, const char *current_config) {
   /* current_config is embedded verbatim as a raw JSON object -- not
    * quote-escaped, trusted to already be valid JSON (the caller's
-   * responsibility; see the matching note in pigeon_https.c). The margin
-   * covers the fixed JSON framing plus an 11-char int32 (49 bytes). */
-  char body[PIGEON_COAP_CONFIG_MAX + 64];
+   * responsibility; see the matching note in pigeon_https.c). */
+  char *body = (char *)pigeon_coap_shadow_blocks;
 
-  snprintk(
-      body, sizeof(body), "{\"current_config\":%s,\"current_version\":%d}", current_config,
-      current_version
+  /* The cap pigeon.h documents and PIGEON_COAP_REPORT_BODY_MAX is sized for. A cut body is not
+   * JSON: the platform would refuse it, and the same bytes again. */
+  int err = pigeon_shadow_report_fits(current_config);
+
+  if (err) {
+    return err;
+  }
+
+  int len = snprintk(
+      body, PIGEON_COAP_REPORT_BODY_MAX, "{\"current_config\":%s,\"current_version\":%d}",
+      current_config, current_version
   );
 
-  uint8_t rsp_code;
-  const uint8_t *payload;
-  size_t payload_len;
-  int err = pigeon_coap_transport_exchange(
-      COAP_METHOD_POST, "shadow", (const uint8_t *)body, strlen(body), NULL, &rsp_code, &payload,
-      &payload_len
+  /* The answer echoes the whole shadow, as large as a GET's, and only its code is read. Asking
+   * for its smallest block (16 bytes) leaves the rest on the terminator, so it is never a
+   * datagram the link cannot carry, whatever the terminator's own ceiling. */
+  struct pigeon_coap_req_opts opts = {
+      .content_format = COAP_CONTENT_FORMAT_APP_JSON,
+      .has_block2 = true,
+      .block2 = 0,
+  };
+  struct pigeon_coap_rsp rsp;
+
+  err = pigeon_coap_exchange(
+      COAP_METHOD_POST, "shadow", (const uint8_t *)body, (size_t)len, &opts, &rsp
   );
 
   if (err) {
     return err;
   }
 
-  if ((rsp_code >> 5) != 2) {
-    LOG_ERR("Shadow report POST returned CoAP %u.%02u", rsp_code >> 5, rsp_code & 0x1F);
+  if ((rsp.code >> 5) != 2) {
+    LOG_ERR("Shadow report POST returned CoAP %u.%02u", rsp.code >> 5, rsp.code & 0x1F);
     return -EIO;
   }
 
@@ -389,6 +694,10 @@ static int pigeon_shadow_report_locked(int32_t current_version, const char *curr
 }
 
 int pigeon_shadow_report(int32_t current_version, const char *current_config) {
+  if (!current_config) {
+    return -EINVAL;
+  }
+
   (void)pigeon_transport_lock(K_FOREVER);
 
   int err = pigeon_shadow_report_locked(current_version, current_config);
@@ -442,31 +751,28 @@ static int pigeon_transport_upload_logs_locked(const uint8_t *data, size_t len) 
     size_t remaining = len - ctx.current;
     size_t this_block = MIN(remaining, (size_t)block_bytes);
     bool last = (this_block == remaining);
-    uint8_t rsp_code;
-    const uint8_t *payload;
-    size_t payload_len;
+    struct pigeon_coap_rsp rsp;
 
-    err = pigeon_coap_transport_exchange(
-        COAP_METHOD_POST, "logs", data + ctx.current, this_block, &opts, &rsp_code, &payload,
-        &payload_len
+    err = pigeon_coap_exchange(
+        COAP_METHOD_POST, "logs", data + ctx.current, this_block, &opts, &rsp
     );
 
     if (err) {
       return err;
     }
 
-    if ((rsp_code >> 5) != 2) {
-      LOG_ERR("Log upload POST returned CoAP %u.%02u", rsp_code >> 5, rsp_code & 0x1F);
+    if ((rsp.code >> 5) != 2) {
+      LOG_ERR("Log upload POST returned CoAP %u.%02u", rsp.code >> 5, rsp.code & 0x1F);
       return -EIO;
     }
 
     /* 2.31 Continue is what acknowledges a non-final block; anything else
      * means the server stopped reassembling early, so every byte still
      * queued behind this one would be appended to nothing. */
-    if (!last && rsp_code != COAP_RESPONSE_CODE_CONTINUE) {
+    if (!last && rsp.code != COAP_RESPONSE_CODE_CONTINUE) {
       LOG_ERR(
           "Log upload block %u answered %u.%02u, expected 2.31 Continue",
-          (unsigned)(ctx.current / block_bytes), rsp_code >> 5, rsp_code & 0x1F
+          (unsigned)(ctx.current / block_bytes), rsp.code >> 5, rsp.code & 0x1F
       );
       return -EIO;
     }

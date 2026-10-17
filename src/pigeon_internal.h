@@ -101,6 +101,11 @@ const struct pigeon_mqtt_config *pigeon_active_mqtt_config(void);
 int pigeon_mqtt_register_psk(void);
 #endif
 
+#if defined(CONFIG_PIGEON_FOTA)
+/* Implemented by pigeon_fota.c: true while pigeon_fota_apply() runs. */
+bool pigeon_fota_download_running(void);
+#endif
+
 #if defined(CONFIG_PIGEON_CONNECTOR_NIDD)
 /* Implemented by pigeon_nidd.c; called by pigeon_init() because the PDP context can only be
  * configured before the attach. */
@@ -169,9 +174,9 @@ int pigeon_transport_upload_logs(const uint8_t *data, size_t len);
 
 #if defined(CONFIG_PIGEON_FOTA)
 /*
- * Implemented only by pigeon_https.c: CONFIG_PIGEON_FOTA depends on the
- * HTTPS, MQTT or NIDD (dedicated CID) connector, and the image comes over
- * HTTPS whichever it is (no CoAP download transport yet). Issues
+ * Implemented only by pigeon_https.c: the image comes over HTTPS whichever
+ * connector carries the shadow (HTTPS, MQTT, CoAP, or NIDD with a dedicated
+ * CID). Issues
  * a device-authed HTTP Range GET against <endpoint>/firmware for
  * [offset, offset+buf_len) and copies whatever body bytes come back into
  * buf. *out_len is set to the number of bytes actually written to buf
@@ -189,25 +194,28 @@ int pigeon_transport_upload_logs(const uint8_t *data, size_t len);
  * the server rate-limited this chunk (HTTP 429) and the transfer should be
  * paced, not abandoned; every other error keeps its previous meaning.
  * Called only from pigeon_fota_apply() (pigeon_fota.c).
+ *
+ * The connection stays open after a chunk for the next one, and is opened
+ * again, resuming at the requested offset, when the server has closed it.
  */
 int pigeon_transport_download_firmware(
     size_t offset, uint8_t *buf, size_t buf_len, size_t *out_len, size_t *out_total,
     struct pigeon_http_result *res
 );
+
+/*
+ * Ends a download: closes the connection pigeon_transport_download_firmware() keeps open across
+ * chunks and logs how many connects the chunks took. Called once after every download, however
+ * it ended, so no connection outlives one. Implemented in pigeon_https.c.
+ */
+void pigeon_transport_download_firmware_done(void);
 #endif /* CONFIG_PIGEON_FOTA */
 
 /*
- * Shared cap on a decoded shadow target_config/current_config's raw JSON
- * byte length. Originated in pigeon_https.c (see its history for the
- * 640/256 -> 320 bump when the "firmware" shadow key landed); moved here so
- * pigeon_ws.c's shadow_update frame decode (CONFIG_PIGEON_WS, below) can
- * share the exact same cap rather than drifting its own. Now sourced from
- * CONFIG_PIGEON_SHADOW_CONFIG_MAX (default 320, the historical value) so an
- * app whose target_config outgrows it -- e.g. the departure board's
- * runtime-tunable NTP/retry/interval keys plus a firmware target -- can
- * raise it without patching this header. pigeon_coap.c intentionally keeps
- * its own separate, smaller PIGEON_COAP_CONFIG_MAX -- CoAP has no WS
- * counterpart and unifying the two isn't part of this reuse rule.
+ * Cap on a decoded shadow target_config/current_config's raw JSON byte length,
+ * including the NUL, shared by every connector: the buffers that receive a
+ * config escaped on the wire are sized off it in pigeon_shadow_wire.h, and
+ * pigeon_shadow_wire_doc() holds the decoded text to it.
  */
 #define PIGEON_HTTPS_CONFIG_MAX CONFIG_PIGEON_SHADOW_CONFIG_MAX
 

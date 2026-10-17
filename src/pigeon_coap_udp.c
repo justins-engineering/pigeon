@@ -6,6 +6,9 @@
 #include <zephyr/net/coap.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
+#if defined(CONFIG_NRF_MODEM_LIB)
+#include <zephyr/net/socket_ncs.h>
+#endif
 
 #include "pigeon_coap_internal.h"
 #include "pigeon_coap_udp_match.h"
@@ -31,6 +34,58 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 #define PIGEON_COAP_UDP_TKL 8
 
+/* A full block of the shadow GET and its options must fit one DTLS record. A native client offers
+ * records of at most CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH (RFC 6066), so a block that size
+ * cannot arrive; the nRF9160 modem takes about 1 KB of datagram, not yet seen above 512-byte
+ * blocks. */
+#if !defined(CONFIG_NRF_MODEM_LIB) && defined(CONFIG_NET_SOCKETS_TLS_SET_MAX_FRAGMENT_LENGTH) && \
+    defined(CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH)
+BUILD_ASSERT(
+    CONFIG_PIGEON_COAP_BLOCK2_SIZE < CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH,
+    "CONFIG_PIGEON_COAP_BLOCK2_SIZE must be below CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH"
+);
+#endif
+#if defined(CONFIG_NRF_MODEM_LIB) && CONFIG_PIGEON_COAP_BLOCK2_SIZE > 512
+#warning "CONFIG_PIGEON_COAP_BLOCK2_SIZE above 512 is unproven on the nRF9160 modem's datagram"
+#endif
+
+#define PIGEON_COAP_UDP_HS_SEC CONFIG_PIGEON_COAP_DTLS_HANDSHAKE_TIMEOUT_SEC
+
+BUILD_ASSERT(
+    PIGEON_COAP_UDP_HS_SEC == 0 || PIGEON_COAP_UDP_HS_SEC == 1 || PIGEON_COAP_UDP_HS_SEC == 3 ||
+        PIGEON_COAP_UDP_HS_SEC == 7 || PIGEON_COAP_UDP_HS_SEC == 15 ||
+        PIGEON_COAP_UDP_HS_SEC == 31 || PIGEON_COAP_UDP_HS_SEC == 63 ||
+        PIGEON_COAP_UDP_HS_SEC == 123,
+    "CONFIG_PIGEON_COAP_DTLS_HANDSHAKE_TIMEOUT_SEC must be 0, 1, 3, 7, 15, 31, 63 or 123"
+);
+
+#if PIGEON_COAP_UDP_HS_SEC > 0
+#if defined(CONFIG_NRF_MODEM_LIB)
+static int pigeon_coap_udp_bound_handshake(int sock) {
+  int timeo = PIGEON_COAP_UDP_HS_SEC;
+
+  return zsock_setsockopt(sock, SOL_TLS, TLS_DTLS_HANDSHAKE_TIMEO, &timeo, sizeof(timeo));
+}
+#else
+/* mbedTLS doubles the retransmission interval from the floor and gives up once an interval at
+ * the ceiling expires: a 1 s floor and a ceiling of half the total spend the modem's 1 + 2 + 4
+ * ... seconds, and 123 ends on the modem's own 60 s interval. */
+static int pigeon_coap_udp_bound_handshake(int sock) {
+  uint32_t min_ms = MSEC_PER_SEC;
+  uint32_t max_ms =
+      (PIGEON_COAP_UDP_HS_SEC == 123 ? 60U : (PIGEON_COAP_UDP_HS_SEC + 1U) / 2U) * MSEC_PER_SEC;
+  int err =
+      zsock_setsockopt(sock, SOL_TLS, TLS_DTLS_HANDSHAKE_TIMEOUT_MIN, &min_ms, sizeof(min_ms));
+
+  if (err) {
+    return err;
+  }
+
+  return zsock_setsockopt(sock, SOL_TLS, TLS_DTLS_HANDSHAKE_TIMEOUT_MAX, &max_ms, sizeof(max_ms));
+}
+#endif
+#endif
+
 /* The DTLS session is long-lived, unlike the TCP transport's
  * connect-per-exchange: the handshake is paid once and every subsequent
  * exchange rides the established session (with CONFIG_PIGEON_COAP_DTLS_CID,
@@ -41,8 +96,16 @@ static int pigeon_coap_udp_sock = -1;
 
 /* Response datagram storage. Payload pointers returned from
  * pigeon_coap_transport_exchange() alias into this, valid until the next
- * exchange (same contract as the TCP transport's body buffer). */
-static uint8_t pigeon_coap_udp_rsp[PIGEON_COAP_MSG_MAX];
+ * exchange (same contract as the TCP transport's body buffer). One byte over
+ * the ceiling, so a datagram that fills it is known to have been cut: a
+ * receive truncates silently, and a cut block would read as a short one, or
+ * a cut last block as a whole one. */
+static uint8_t pigeon_coap_udp_rsp[PIGEON_COAP_RSP_MAX + 1];
+
+/* Static rather than on the caller's stack: one caller is the log upload on the system
+ * workqueue, and the transport lock already serializes every exchange. Retransmissions resend
+ * from here, so it holds its bytes until the exchange ends. */
+static uint8_t pigeon_coap_udp_req[PIGEON_COAP_REQ_MAX];
 
 static void pigeon_coap_udp_close(void) {
   if (pigeon_coap_udp_sock >= 0) {
@@ -88,6 +151,9 @@ static int pigeon_coap_udp_connect(void) {
   bool using_psk = coap_cfg->tls_psk_identity && coap_cfg->tls_psk_secret;
   int sock = -1;
   int last_errno = EHOSTUNREACH;
+  /* A fatal alert during the handshake: the peer answered and refused this device's
+   * credentials, which pigeon_coap.c holds off on rather than retrying. */
+  bool refused = false;
 
   for (struct zsock_addrinfo *res = addr_list; res; res = res->ai_next) {
     sock = zsock_socket(res->ai_family, SOCK_DGRAM, IPPROTO_DTLS_1_2);
@@ -125,6 +191,14 @@ static int pigeon_coap_udp_connect(void) {
     }
 #endif
 
+#if PIGEON_COAP_UDP_HS_SEC > 0
+    /* Not fatal: without the bound a handshake can still complete, and refusing to try would
+     * leave the device with no session at all. */
+    if (pigeon_coap_udp_bound_handshake(sock)) {
+      LOG_WRN("DTLS handshake timeout not accepted (%d); continuing without", -errno);
+    }
+#endif
+
     if (!using_psk) {
       err = zsock_setsockopt(
           sock, SOL_TLS, TLS_HOSTNAME, pigeon_coap_host, strlen(pigeon_coap_host)
@@ -141,13 +215,18 @@ static int pigeon_coap_udp_connect(void) {
     /* Blocking DTLS handshake. */
     err = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
     if (err) {
-      LOG_WRN(
-          "DTLS handshake with %s (family %d) failed: %d, trying next address",
-          pigeon_coap_host, res->ai_family, -errno
-      );
       last_errno = errno;
+      LOG_WRN(
+          "DTLS handshake with %s (family %d) failed: %d", pigeon_coap_host, res->ai_family,
+          -last_errno
+      );
       zsock_close(sock);
       sock = -1;
+      /* Every address is the same terminator, which would refuse the next handshake too. */
+      if (last_errno == ECONNABORTED) {
+        refused = true;
+        break;
+      }
       continue;
     }
 
@@ -161,7 +240,7 @@ static int pigeon_coap_udp_connect(void) {
         "DTLS handshake with %s failed on every resolved address: %d", pigeon_coap_host,
         last_errno
     );
-    return -last_errno;
+    return refused ? PIGEON_COAP_HANDSHAKE_REFUSED : -last_errno;
   }
 
 #if defined(CONFIG_PIGEON_COAP_DTLS_CID)
@@ -254,6 +333,12 @@ static int pigeon_coap_udp_wait_one(
   if (n == 0) {
     return -ECONNRESET;
   }
+  if ((size_t)n == sizeof(pigeon_coap_udp_rsp)) {
+    LOG_ERR(
+        "CoAP response over %u bytes (see CONFIG_PIGEON_COAP_BLOCK2_SIZE)", PIGEON_COAP_RSP_MAX
+    );
+    return -EMSGSIZE;
+  }
 
   struct coap_packet rsp;
 
@@ -296,17 +381,15 @@ static int pigeon_coap_udp_wait_one(
  * responses. */
 static int pigeon_coap_udp_do_exchange(
     uint8_t code, const char *leaf, const uint8_t *payload, size_t payload_len,
-    const struct pigeon_coap_req_opts *opts, uint8_t *rsp_code, const uint8_t **rsp_payload,
-    size_t *rsp_payload_len
+    const struct pigeon_coap_req_opts *opts, struct pigeon_coap_rsp *out
 ) {
-  uint8_t req_buf[PIGEON_COAP_MSG_MAX];
   struct coap_packet req;
   uint8_t *token = coap_next_token();
   uint16_t req_id = coap_next_id();
 
   int err = coap_packet_init(
-      &req, req_buf, sizeof(req_buf), COAP_VERSION_1, COAP_TYPE_CON, PIGEON_COAP_UDP_TKL, token,
-      code, req_id
+      &req, pigeon_coap_udp_req, sizeof(pigeon_coap_udp_req), COAP_VERSION_1, COAP_TYPE_CON,
+      PIGEON_COAP_UDP_TKL, token, code, req_id
   );
 
   if (err) {
@@ -431,21 +514,12 @@ static int pigeon_coap_udp_do_exchange(
   }
 
 deliver:
-  *rsp_code = coap_header_get_code(&rsp);
-
-  uint16_t found_len = 0;
-  const uint8_t *found = coap_packet_get_payload(&rsp, &found_len);
-
-  *rsp_payload = found_len ? found : NULL;
-  *rsp_payload_len = found_len;
-
-  return 0;
+  return pigeon_coap_read_packet(&rsp, out);
 }
 
 int pigeon_coap_transport_exchange(
     uint8_t code, const char *leaf, const uint8_t *payload, size_t payload_len,
-    const struct pigeon_coap_req_opts *opts, uint8_t *rsp_code, const uint8_t **rsp_payload,
-    size_t *rsp_payload_len
+    const struct pigeon_coap_req_opts *opts, struct pigeon_coap_rsp *rsp
 ) {
   int err = pigeon_coap_parse_endpoint();
 
@@ -458,9 +532,7 @@ int pigeon_coap_transport_exchange(
     return err;
   }
 
-  err = pigeon_coap_udp_do_exchange(
-      code, leaf, payload, payload_len, opts, rsp_code, rsp_payload, rsp_payload_len
-  );
+  err = pigeon_coap_udp_do_exchange(code, leaf, payload, payload_len, opts, rsp);
 
   if (err) {
     /* Whatever went wrong (retransmits exhausted, socket error, RST), the

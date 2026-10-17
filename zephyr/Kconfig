@@ -111,7 +111,7 @@ if PIGEON_CONNECTOR_COAP
 
 choice PIGEON_COAP_TRANSPORT
   prompt "CoAP transport"
-  default PIGEON_COAP_TRANSPORT_TCP
+  default PIGEON_COAP_TRANSPORT_UDP
 
 config PIGEON_COAP_TRANSPORT_TCP
   bool "CoAP over TLS/TCP (RFC 8323, coaps+tcp://)"
@@ -125,10 +125,12 @@ config PIGEON_COAP_TRANSPORT_TCP
 config PIGEON_COAP_TRANSPORT_UDP
   bool "CoAP over DTLS/UDP (RFC 7252, coaps://)"
   help
-    The primary transport for constrained battery/cellular devices: a
-    single long-lived DTLS session (PSK, TLS_PSK_WITH_AES_128_CCM_8
-    target) carrying proper RFC 7252 confirmable exchanges -- CON/ACK,
-    exponential-backoff retransmission, and duplicate detection, governed
+    The default, because the platform mints coaps:// endpoints and the
+    scheme must match the build's transport. The primary transport for
+    constrained battery/cellular devices: a single long-lived DTLS
+    session (PSK, TLS_PSK_WITH_AES_128_CCM_8 target) carrying proper
+    RFC 7252 confirmable exchanges -- CON/ACK, exponential-backoff
+    retransmission, and duplicate detection, governed
     by Zephyr's own CoAP transmission Kconfigs
     (CONFIG_COAP_INIT_ACK_TIMEOUT_MS, CONFIG_COAP_ACK_RANDOM_PERCENT,
     CONFIG_COAP_BACKOFF_PERCENT, CONFIG_COAP_MAX_RETRANSMIT -- RFC 7252
@@ -189,6 +191,42 @@ config PIGEON_COAP_DTLS_CID
     doing RFC 6347 cookie exchange (2 without), ~650 bytes of handshake
     traffic with these PSK suites.
 
+config PIGEON_COAP_DTLS_HANDSHAKE_TIMEOUT_SEC
+  int "Time one DTLS handshake may take (seconds, 0 for the stack's own)"
+  default 31
+  range 0 123
+  help
+    nrf_socket.h gives the nRF91 modem's own default for a DTLS handshake
+    both as no timeout and as 123 s, and the handshake runs under the
+    transport lock every other call into this library waits on, so a peer
+    that stops answering mid-handshake would hold that lock that long or
+    for good. The modem accepts only 1, 3, 7, 15, 31, 63
+    and 123 (its retransmission schedule summed), and the build refuses any
+    other value. On native sockets the same total bounds mbedTLS's
+    retransmission of each handshake flight, and
+    CONFIG_NET_SOCKETS_TLS_CONNECT_TIMEOUT still bounds the whole connect.
+
+config PIGEON_COAP_BLOCK2_SIZE
+  int "Block size the shadow GET asks for (bytes)"
+  default 512
+  range 16 1024
+  help
+    The shadow GET asks for its response in blocks of this size (RFC 7959
+    Block2) and reassembles them, so a shadow larger than one datagram
+    still arrives: the departure board's, with a firmware target, is about
+    1.1 KB, past the nRF9160 modem's 1 KB DTLS datagram. A power of two,
+    which the build checks. The terminator may answer in smaller blocks
+    (loft serves at most its LOFT_UDP_MAX_BLOCK_BYTES) and the device
+    follows; it never answers in larger ones. 512 is what loft's runbook
+    sets for an nRF9160 fleet, and the log upload's block size. Each block
+    is one more round trip, and on loft one more request to the platform.
+    The response buffer holds one block and its options, so it also sets
+    the largest answer the connector takes. On native sockets it must be
+    below CONFIG_NET_SOCKETS_DTLS_MAX_FRAGMENT_LENGTH (1024 by default),
+    the record size the client offers, which the build checks; on the
+    nRF9160 a size above 512 builds with a warning until the bench shows
+    the modem carries it.
+
 endif # PIGEON_COAP_TRANSPORT_UDP
 
 config PIGEON_COAP_TLS_PSK_IDENTITY
@@ -232,12 +270,75 @@ config PIGEON_COAP_SEC_TAG
     CONFIG_PIGEON_HTTPS_SEC_TAG. Must match whatever the application
     provisioned under this tag.
 
+config PIGEON_COAP_AUTH_BACKOFF_SEC
+  int "Longest hold-off after the platform refuses this device's credentials (seconds)"
+  default 900
+  range 1 86400
+  help
+    A handshake the terminator refuses with a fatal alert (an identity
+    it does not know, such as a deleted pigeon, or a secret that does not
+    match) and a 4.01 or 4.03 answer (a token revoked by a refresh, a
+    Uri-Path naming another pigeon) will answer the same to every retry
+    until something changes off the device. While a hold runs every CoAP
+    request returns -EACCES without a radio access; the first one after it
+    tries again. The first hold lasts CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC
+    and each refusal after it doubles the next, up to this; any other
+    answer from the platform starts the count again. A terminator that
+    abandons a handshake without an alert leaves the device a handshake
+    timeout instead, which reads as a lost link and is retried on the
+    application's schedule. DTLS lets a peer drop a record that fails
+    authentication without an alert, so a wrong key can look like that
+    too; which errno the nRF91 modem gives a refused handshake is not yet
+    seen on hardware.
+
+config PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC
+  int "First hold-off after a credential refusal (seconds)"
+  default 60
+  range 1 86400
+  help
+    The same refusal also comes from things that pass: on native sockets
+    any handshake error but a timeout reads as one, including a send that
+    failed when the link dropped, and loft refuses every handshake it
+    cannot look the key up for while the platform is unreachable. A short
+    first hold lets a device back within a minute of those, and the
+    doubling still takes a device that really is refused to
+    CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC. At most that value, which the
+    build checks.
+
+config PIGEON_COAP_SHADOW_GET_BUDGET_SEC
+  int "Time a block-wise shadow GET may go on asking for blocks (seconds)"
+  default 60
+  range 1 3600
+  help
+    The shadow GET holds the transport lock across every block it asks
+    for, each exchange may take Zephyr's MAX_TRANSMIT_WAIT (93 s at its
+    defaults), and the number of blocks is the terminator's choice, so
+    without a bound one GET could hold the lock for many minutes while
+    every other caller waits. Checked before each block after the first,
+    as the log upload checks its own budget, so the real bound is this
+    plus one exchange. A GET that runs out returns -ETIMEDOUT and the next
+    one starts again at block 0. A healthy board-sized shadow takes a few
+    round trips.
+
+config PIGEON_COAP_BLOCK2_MIN_SIZE
+  int "Smallest block the shadow GET follows (bytes)"
+  default 128
+  range 16 1024
+  help
+    A terminator may answer the shadow GET in smaller blocks than it asked
+    for, and each block is one more exchange under the transport lock and,
+    on loft, one more request to the platform: at 16 bytes the largest
+    document at a 768-byte config cap is 128 of them. A block 0 below this
+    size is refused with -EBADMSG. A power of two, which the build checks,
+    and on DTLS/UDP at most CONFIG_PIGEON_COAP_BLOCK2_SIZE.
+
 endif # PIGEON_CONNECTOR_COAP
 
-# Also live on an MQTT or NIDD build that carries FOTA: the image fetch is an
-# ordinary HTTPS request served by pigeon_https.c, so it needs the same
+# Also live on an MQTT, NIDD or CoAP build that carries FOTA: the image fetch
+# is an ordinary HTTPS request served by pigeon_https.c, so it needs the same
 # socket knobs even though the connector itself is somewhere else.
-if PIGEON_CONNECTOR_HTTPS || ((PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD) && PIGEON_FOTA)
+if PIGEON_CONNECTOR_HTTPS || \
+   ((PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD || PIGEON_CONNECTOR_COAP) && PIGEON_FOTA)
 
 config PIGEON_HTTPS_SEC_TAG
   int "TLS sec_tag for the Pigeon HTTPS requests"
@@ -255,7 +356,12 @@ config PIGEON_HTTPS_SEC_TAG
     from CONFIG_PIGEON_MQTT_SEC_TAG -- and necessarily so in PSK mode,
     where that tag holds a pre-shared key rather than a CA certificate.
     On a NIDD build with CONFIG_PIGEON_FOTA it is the tag for that same
-    firmware host, reached over the IP PDN beside the Non-IP one.
+    firmware host, reached over the IP PDN beside the Non-IP one. On a
+    CoAP build with CONFIG_PIGEON_FOTA it is the firmware host's CA and
+    must differ from CONFIG_PIGEON_COAP_SEC_TAG (a build error): a PSK
+    beside a CA makes the nRF91 modem offer PSK suites on that tag, and
+    the image fetch cannot connect. Both default to 1, so such a build
+    names at least one of them.
 
 config PIGEON_HTTPS_NATIVE_TLS
   bool "Run TLS natively (mbedTLS) over an offloaded transport socket"
@@ -281,7 +387,7 @@ config PIGEON_HTTPS_NATIVE_TLS
     connector socket: shadow, telemetry, log upload, and FOTA downloads.
     CONFIG_PIGEON_WS opens its own sockets and does not honor this yet.
 
-endif # PIGEON_CONNECTOR_HTTPS || ((PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD) && PIGEON_FOTA)
+endif # PIGEON_CONNECTOR_HTTPS || (another connector && PIGEON_FOTA)
 
 if PIGEON_CONNECTOR_MQTT
 
@@ -531,17 +637,22 @@ config PIGEON_SHADOW_CONFIG_MAX
   default 320
   range 64 4096
   help
-    Cap on one decoded shadow config's raw JSON text, shared by the HTTPS
-    connector's shadow GET decode, pigeon_shadow_report()'s body framing,
-    and (CONFIG_PIGEON_WS) the shadow_update frame decode. The default is
-    the historical built-in value, sized for a target_config of a few
-    short app keys plus a "firmware" FOTA target. Raise it when the app's
-    target_config grows past that (a truncated config fails JSON parsing
-    downstream, it doesn't degrade gracefully). Static RAM cost scales
-    with it: the HTTPS connector keeps two receive/accumulate buffers
-    sized ~2.5x this value each (see PIGEON_HTTPS_RECV_BUF_LEN in
-    pigeon_https.c for the arithmetic), plus per-call stack framing of
-    about 1x. CONFIG_PIGEON_WS users raising this should check
+    Cap on one decoded shadow config's raw JSON text, shared by every
+    connector's shadow decode and by pigeon_shadow_report()'s body framing.
+    The default is the historical built-in value, sized for a
+    target_config of a few short app keys plus a "firmware" FOTA target.
+    Raise it when the app's target_config grows past that (a config over
+    the cap is refused, not truncated).
+
+    A config arrives escaped inside a JSON string, where each quote or
+    backslash takes one byte more, so the receive buffers hold a quarter
+    more than this: a config under the cap decodes while its length plus
+    its count of quotes and backslashes stays under 1.25 times this value.
+    Static RAM scales with it: two
+    such config buffers for the decoded shadow, and on HTTPS two receive
+    buffers of about 2.5x this value (PIGEON_SHADOW_DOC_MAX,
+    pigeon_shadow_wire.h); CoAP's one response buffer is the same size.
+    CONFIG_PIGEON_WS users raising this should check
     CONFIG_PIGEON_WS_RX_BUF_SIZE still covers a full shadow_update frame
     (two escaped configs plus framing).
 
@@ -621,7 +732,7 @@ endif # PIGEON_LOG_UPLOAD
 config PIGEON_FOTA
   bool "Firmware-over-the-air (FOTA) updates via MCUboot"
   default n
-  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_MQTT || \
+  depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_COAP || \
              (PIGEON_CONNECTOR_NIDD && PIGEON_NIDD_DEDICATED_CID)
   depends on BOOTLOADER_MCUBOOT
   depends on IMG_MANAGER
@@ -653,8 +764,10 @@ config PIGEON_FOTA
     CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT below, since CONFIG_PIGEON_ENDPOINT
     there names the broker. A NIDD build fetches the same way over the IP
     PDN beside its Non-IP one, which is why it needs
-    CONFIG_PIGEON_NIDD_DEDICATED_CID. The CoAP connector has no download
-    transport for this yet.
+    CONFIG_PIGEON_NIDD_DEDICATED_CID. A CoAP build fetches the same way:
+    the shadow that names the image arrives over CoAP and the image itself
+    over HTTPS, because a megabyte in 1 KB DTLS blocks would be a
+    platform request per block with no resume.
 
     Default backend is upstream Zephyr's own flash_img/stream_flash +
     boot_request_upgrade() (see PIGEON_FOTA_NCS below for the vendor
@@ -682,23 +795,48 @@ if PIGEON_FOTA
 
 config PIGEON_FOTA_HTTPS_ENDPOINT
   string "HTTPS device base the firmware image is fetched from"
-  depends on PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD
+  depends on PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_NIDD || PIGEON_CONNECTOR_COAP
   default ""
   help
     This pigeon's own https:// device base, e.g.
     https://api.pidgeiot.com/device/pigeons/<pigeon_id> -- exactly what an
     HTTPS-connector build puts in CONFIG_PIGEON_ENDPOINT, and needed as its
     own symbol here because on an MQTT build CONFIG_PIGEON_ENDPOINT names
-    the broker (mqtts://host:8883), which serves no firmware, and on a NIDD
-    build the Non-IP APN (nidd://VZWSCEF).
+    the broker (mqtts://host:8883), which serves no firmware, on a NIDD
+    build the Non-IP APN (nidd://VZWSCEF), and on a CoAP build the
+    terminator (coaps://host:5684/...).
 
-    Required whenever CONFIG_PIGEON_FOTA is on with the MQTT or NIDD
+    Required whenever CONFIG_PIGEON_FOTA is on with the MQTT, NIDD or CoAP
     connector, and enforced at build time rather than at download time: an
-    empty value is a BUILD_ASSERT in pigeon_https.c, not a device that gets
-    a firmware target and then cannot fetch it. The same build must also
-    carry CONFIG_PIGEON_TOKEN, even in MQTT's PSK mode, because the image
-    fetch is an ordinary device-authenticated HTTPS request whatever the
-    connector itself uses.
+    empty value, or one that does not start with https://, is a
+    BUILD_ASSERT in pigeon_https.c, not a device that gets a firmware
+    target and then cannot fetch it. The same build must also
+    carry CONFIG_PIGEON_TOKEN, even in MQTT's PSK mode and on CoAP, because
+    the image fetch is an ordinary device-authenticated HTTPS request
+    whatever the connector itself uses.
+
+    A CoAP build with CONFIG_PIGEON_COAP_HTTPS_SHADOW reads and acks its
+    shadow here too when the application falls back to HTTPS.
+
+config PIGEON_COAP_HTTPS_SHADOW
+  bool "HTTPS shadow fallback for a CoAP build"
+  depends on PIGEON_CONNECTOR_COAP
+  default n
+  help
+    Adds pigeon_https_shadow_get() and pigeon_https_shadow_report(): the
+    shadow GET and report over HTTPS, to CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT
+    with CONFIG_PIGEON_TOKEN, for a device whose CoAP path is down. The
+    shadow is what carries a config change, a reboot and a firmware
+    target, so without it such a device can change image only at a visit.
+
+    When to fall back is the application's decision: the library keeps no
+    state, timer or mode for it, and telemetry and logs stay on CoAP. The
+    two calls borrow the image fetch's parser buffer and the CoAP shadow
+    GET's reassembly buffer and decode target, all used only under the
+    transport lock, so they add no static RAM. Each call closes a firmware
+    download's kept connection, keeping the secure sockets below the
+    nRF91 modem's ceiling, so an app that falls back on every poll during
+    a download makes it reconnect once per poll.
 
 config PIGEON_FOTA_NCS
   bool "Use the nRF Connect SDK dfu_target backend instead of upstream flash_img"
@@ -798,10 +936,12 @@ config PIGEON_FOTA_CHUNK_YIELD_MS
   help
     Sleep this long between consecutive Range-GET chunk requests during
     pigeon_fota_apply(). 0 (the default) fetches chunks back to back,
-    which on a narrow link (LTE-M) can saturate the modem's downlink and
-    DNS/socket capacity so thoroughly that the application's own
-    concurrent traffic starves -- on an nRF9160 departure sign, the app's
-    30s fetch cycle failed repeatedly for the whole download. A modest
+    which on a narrow link (LTE-M) can saturate the modem's downlink so
+    thoroughly that the application's own concurrent traffic starves --
+    on an nRF9160 departure sign, the app's 30s fetch cycle failed
+    repeatedly for the whole download, when each chunk also cost a DNS
+    lookup and a handshake. A download now keeps one connection, so what
+    the yield buys is downlink airtime and pacing. A modest
     yield (tens of ms)
     opens periodic airtime windows for the rest of the system at a small
     cost in total download time (chunks x yield). Tune per-fleet; the
@@ -825,8 +965,13 @@ config PIGEON_FOTA_CHUNK_RETRIES
     append-only, with no way to un-write a partial chunk) still ends the
     call, to be picked up by PIGEON_FOTA_RESUME on the next one.
 
-    0 restores the previous behavior, where the first failed chunk ended
-    the whole transfer.
+    Not counted: a request that meets a kept connection the server has
+    already closed (no status line: an empty answer, a reset or a broken
+    pipe) is sent once more on a fresh connection, since an idle close
+    says nothing about the transfer. So a chunk can cost one extra GET
+    beyond this budget.
+
+    0 ends the transfer at the first counted failure.
 
 config PIGEON_FOTA_RATE_LIMIT_RETRIES
   int "Consecutive rate-limit pauses tolerated per chunk"
@@ -930,6 +1075,42 @@ config PIGEON_FOTA_CURRENT_VERSION
     image or never converge.
 
 endif # PIGEON_FOTA
+
+config PIGEON_TOKEN_ROTATION
+  bool "Remote device token rotation"
+  default n
+  depends on PIGEON_CONNECTOR_HTTPS
+  help
+    Lets the platform replace this device's bearer token without a reflash.
+    Once per boot, and every 24 h of uptime, pigeon_shadow_get() asks
+    POST <CONFIG_PIGEON_ENDPOINT>/token whether rotation is due. When it is,
+    the reply carries a new token, which is saved to this pigeon's settings
+    record "pigeon/token/<pigeon id>", read back, and then proven on the
+    same route; only that
+    proof retires the old token on the server, so a reset or a lost reply at
+    any step leaves the device holding a token the server accepts.
+    CONFIG_PIGEON_TOKEN stays required and becomes the first-boot value.
+
+    The record lives in the settings partition, outside both image slots, so
+    any later image built with this option for the same pigeon reads it,
+    whatever host its CONFIG_PIGEON_ENDPOINT names. Once a device has
+    rotated, an image built without it, or a full-erase reflash, holds only
+    the retired baked token.
+
+    No check runs while the running image is unconfirmed, a firmware download
+    is running, or an update is staged for the next boot, and no download
+    starts while a new token awaits its proof. Without MCUboot there is
+    nothing to revert, stage or download, and none of these apply.
+
+    The build refuses to go ahead without a settings backend (CONFIG_SETTINGS
+    and, for example, CONFIG_SETTINGS_NVS) rather than silently dropping the
+    option: an image that claims rotation but cannot keep a rotated token is
+    a lockout image once its pigeon has rotated. It also refuses HTTP client
+    debug logging, which logs the Authorization header, mbedTLS debug at
+    level 3 or above, which logs the TLS secrets and plaintext,
+    CONFIG_MCUMGR_GRP_SETTINGS, and CONFIG_PIGEON_SHELL_ALLOW_ALL,
+    CONFIG_SETTINGS_SHELL or CONFIG_FLASH_SHELL beside CONFIG_PIGEON_SHELL,
+    each of which reaches the stored token.
 
 config PIGEON_WS
   bool "WebSocket push channel (persistent connection to <endpoint>/ws)"
@@ -1393,7 +1574,8 @@ config PIGEON_ENDPOINT
     CONFIG_PIGEON_CONNECTOR_COAP -- a coaps:// (RFC 7252 CoAP-over-
     DTLS/UDP, CONFIG_PIGEON_COAP_TRANSPORT_UDP) or coaps+tcp:// (RFC 8323
     CoAP-over-TLS/TCP, CONFIG_PIGEON_COAP_TRANSPORT_TCP) host; the scheme
-    must match the compiled-in transport (validated at first use). For
+    must match the compiled-in transport (a build error with GCC or
+    Clang, and refused at first use regardless). For
     CONFIG_PIGEON_CONNECTOR_MQTT it is the broker itself and carries no
     path at all (mqtts://mqtt.pidgeiot.com:8883): the pigeon is named by
     the handshake, not by a URL, which is also why that connector needs
@@ -1416,14 +1598,20 @@ config PIGEON_TOKEN
     building the Authorization header. Returned once at provisioning (or
     re-minted, invalidating the previous token, via a token/refresh call);
     override this per build (e.g. via a board/app Kconfig fragment) rather
-    than committing a real token here. Read by the HTTPS connector (the
+    than committing a real token here. Under CONFIG_PIGEON_TOKEN_ROTATION
+    this is the first-boot value: the device then uses whatever token it
+    last rotated to, kept in settings, and falls back to this one only when
+    that record is empty, belongs to another endpoint, or holds a token
+    that expires before this one does. Read by the HTTPS connector (the
     Authorization header) and by CONFIG_PIGEON_MQTT_AUTH_CERT (the CONNECT
     password). A NIDD build reads it only for CONFIG_PIGEON_FOTA, whose
     image fetch is an HTTPS request over the IP PDN. The connectors that
     authenticate through a PSK handshake instead -- CoAP, and
-    CONFIG_PIGEON_MQTT_AUTH_PSK -- never read it: the platform maps the
-    handshake identity to the pigeon and holds the token server-side, so
-    those builds may leave it empty.
+    CONFIG_PIGEON_MQTT_AUTH_PSK -- read it only for CONFIG_PIGEON_FOTA's
+    image fetch: the platform maps the handshake identity to the pigeon and
+    holds the token server-side, so without FOTA those builds may leave it
+    empty. With FOTA it is the token the platform holds for this pigeon,
+    the same one the terminator presents on the device's behalf.
 
 config PIGEON_TELEMETRY_MAX_KEYS
   int "Max distinct telemetry keys pending between flushes"

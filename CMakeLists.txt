@@ -35,12 +35,17 @@ zephyr_library_sources_ifdef(CONFIG_PIGEON_COAP_TRANSPORT_UDP src/pigeon_coap_ud
 # pigeon_https.c is two things: the HTTPS connector, and the FOTA image
 # fetch. A firmware image stays on HTTPS whatever the connector is (it runs to
 # megabytes and the device route already serves it Range-chunked), so an
-# MQTT or NIDD build with FOTA compiles this file for its second half only --
-# the connector hooks inside it are #ifdef'd out there, since the other
-# connector defines those same symbols.
+# MQTT, NIDD or CoAP build with FOTA compiles this file for its second half
+# only -- the connector hooks inside it are #ifdef'd out there, since the
+# other connector defines those same symbols.
 if(CONFIG_PIGEON_CONNECTOR_HTTPS OR (CONFIG_PIGEON_CONNECTOR_MQTT AND CONFIG_PIGEON_FOTA) OR
-   (CONFIG_PIGEON_CONNECTOR_NIDD AND CONFIG_PIGEON_FOTA))
+   (CONFIG_PIGEON_CONNECTOR_NIDD AND CONFIG_PIGEON_FOTA) OR
+   (CONFIG_PIGEON_CONNECTOR_COAP AND CONFIG_PIGEON_FOTA))
   zephyr_library_sources(src/pigeon_https.c)
+endif()
+# The shadow document every connector but NIDD receives as JSON.
+if(CONFIG_PIGEON_CONNECTOR_HTTPS OR CONFIG_PIGEON_CONNECTOR_COAP OR CONFIG_PIGEON_CONNECTOR_MQTT)
+  zephyr_library_sources(src/pigeon_shadow_wire.c)
 endif()
 zephyr_library_sources_ifdef(CONFIG_PIGEON_CONNECTOR_MQTT  src/pigeon_mqtt.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_CONNECTOR_MQTT  src/pigeon_mqtt_policy.c)
@@ -58,6 +63,7 @@ zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA            src/pigeon_fota.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_TELEMETRY_BATCH src/pigeon_telemetry_batch.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA_RESUME     src/pigeon_fota_resume.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_FOTA_ATTEMPT_BUDGET src/pigeon_fota_attempts.c)
+zephyr_library_sources_ifdef(CONFIG_PIGEON_TOKEN_ROTATION  src/pigeon_token.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_WS              src/pigeon_ws.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_SHELL           src/pigeon_shell.c)
 zephyr_library_sources_ifdef(CONFIG_PIGEON_WATCHDOG        src/pigeon_watchdog.c)

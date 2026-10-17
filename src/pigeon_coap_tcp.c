@@ -23,8 +23,12 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
 
 /* Response body (Options+Payload, per RFC 8323 framing) accumulated by
  * pigeon_coap_tcp_read_frame(). */
-static uint8_t pigeon_coap_tcp_body[PIGEON_COAP_MSG_MAX];
+static uint8_t pigeon_coap_tcp_body[PIGEON_COAP_RSP_MAX];
 static size_t pigeon_coap_tcp_body_len;
+
+/* Static rather than on the caller's stack, for the reason pigeon_coap_udp.c gives: the log
+ * upload runs on the system workqueue, and the transport lock serializes exchanges. */
+static uint8_t pigeon_coap_tcp_req[PIGEON_COAP_REQ_MAX];
 
 static int pigeon_coap_tcp_connect(void) {
   int err = pigeon_coap_register_psk();
@@ -63,6 +67,9 @@ static int pigeon_coap_tcp_connect(void) {
   bool using_psk = coap_cfg->tls_psk_identity && coap_cfg->tls_psk_secret;
   int sock = -1;
   int last_errno = EHOSTUNREACH;
+  /* A fatal alert during the handshake: the peer answered and refused this device's
+   * credentials, which pigeon_coap.c holds off on rather than retrying. */
+  bool refused = false;
 
   for (struct zsock_addrinfo *res = addr_list; res; res = res->ai_next) {
     sock = zsock_socket(res->ai_family, SOCK_STREAM, IPPROTO_TLS_1_2);
@@ -99,13 +106,18 @@ static int pigeon_coap_tcp_connect(void) {
 
     err = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
     if (err) {
-      LOG_WRN(
-          "Failed to connect to %s (family %d): %d, trying next address", pigeon_coap_host,
-          res->ai_family, -errno
-      );
       last_errno = errno;
+      LOG_WRN(
+          "Failed to connect to %s (family %d): %d", pigeon_coap_host, res->ai_family,
+          -last_errno
+      );
       zsock_close(sock);
       sock = -1;
+      /* Every address is the same terminator, which would refuse the next handshake too. */
+      if (last_errno == ECONNABORTED) {
+        refused = true;
+        break;
+      }
       continue;
     }
 
@@ -116,7 +128,7 @@ static int pigeon_coap_tcp_connect(void) {
 
   if (sock < 0) {
     LOG_ERR("Failed to connect to %s on every resolved address: %d", pigeon_coap_host, last_errno);
-    return -last_errno;
+    return refused ? PIGEON_COAP_HANDSHAKE_REFUSED : -last_errno;
   }
 
   return sock;
@@ -240,8 +252,9 @@ static int pigeon_coap_tcp_build_request(
  * connection. An empty CSM (no options) advertises the spec defaults --
  * Max-Message-Size 1152, and no Block-Wise-Transfer capability. Both still
  * hold: the capability indication is about what this peer can be SENT, and
- * nothing here reassembles a block-wise response, every response this
- * transport reads being one frame. A request body split into Block1 blocks
+ * this transport never asks for Block2, so a shadow arrives in one frame (a
+ * server that splits it anyway is reassembled by pigeon_coap.c, BERT
+ * refused). A request body split into Block1 blocks
  * (CONFIG_PIGEON_LOG_UPLOAD) is the other direction and needs no capability
  * of ours; if anything it keeps this transport further inside the peer's own
  * 1152-byte default than sending a large body whole would. The peer's own
@@ -381,76 +394,9 @@ static int pigeon_coap_tcp_read_message(
   return -EBADMSG;
 }
 
-/* Skips over the (delta/length-encoded, RFC 7252 sec 3.1) Options in body to
- * find the payload, if any. This client never needs an option's own value
- * (mirroring pigeon_https.c not caring about response headers beyond
- * status), only where it ends. */
-static int pigeon_coap_tcp_find_payload(
-    uint8_t *body, size_t body_len, uint8_t **payload, size_t *payload_len
-) {
-  size_t off = 0;
-
-  while (off < body_len) {
-    uint8_t opt_hdr = body[off];
-
-    if (opt_hdr == 0xFF) {
-      *payload = body + off + 1;
-      *payload_len = body_len - off - 1;
-      return 0;
-    }
-
-    off++;
-
-    uint16_t delta = opt_hdr >> 4;
-    uint16_t len = opt_hdr & 0x0F;
-
-    if (delta == 13) {
-      if (off >= body_len) {
-        return -EBADMSG;
-      }
-      delta = 13 + body[off++];
-    } else if (delta == 14) {
-      if (off + 1 >= body_len) {
-        return -EBADMSG;
-      }
-      delta = 269 + sys_get_be16(&body[off]);
-      off += 2;
-    } else if (delta == 15) {
-      return -EBADMSG;
-    }
-    ARG_UNUSED(delta);
-
-    if (len == 13) {
-      if (off >= body_len) {
-        return -EBADMSG;
-      }
-      len = 13 + body[off++];
-    } else if (len == 14) {
-      if (off + 1 >= body_len) {
-        return -EBADMSG;
-      }
-      len = 269 + sys_get_be16(&body[off]);
-      off += 2;
-    } else if (len == 15) {
-      return -EBADMSG;
-    }
-
-    if (off + len > body_len) {
-      return -EBADMSG;
-    }
-    off += len;
-  }
-
-  *payload = NULL;
-  *payload_len = 0;
-
-  return 0;
-}
-
 int pigeon_coap_transport_exchange(
     uint8_t code, const char *leaf, const uint8_t *payload, size_t payload_len,
-    const struct pigeon_coap_req_opts *opts, uint8_t *rsp_code, const uint8_t **rsp_payload,
-    size_t *rsp_payload_len
+    const struct pigeon_coap_req_opts *opts, struct pigeon_coap_rsp *rsp
 ) {
   int err = pigeon_coap_parse_endpoint();
 
@@ -471,12 +417,12 @@ int pigeon_coap_transport_exchange(
     return err;
   }
 
-  uint8_t req_buf[PIGEON_COAP_MSG_MAX];
   uint8_t *req_start;
   size_t req_len;
 
   err = pigeon_coap_tcp_build_request(
-      req_buf, sizeof(req_buf), code, leaf, payload, payload_len, opts, &req_start, &req_len
+      pigeon_coap_tcp_req, sizeof(pigeon_coap_tcp_req), code, leaf, payload, payload_len, opts,
+      &req_start, &req_len
   );
   if (err) {
     zsock_close(sock);
@@ -492,9 +438,12 @@ int pigeon_coap_transport_exchange(
     return err;
   }
 
+  uint8_t rsp_code;
+
   pigeon_coap_tcp_body_len = 0;
   err = pigeon_coap_tcp_read_message(
-      sock, pigeon_coap_tcp_body, sizeof(pigeon_coap_tcp_body), &pigeon_coap_tcp_body_len, rsp_code
+      sock, pigeon_coap_tcp_body, sizeof(pigeon_coap_tcp_body), &pigeon_coap_tcp_body_len,
+      &rsp_code
   );
   zsock_close(sock);
 
@@ -502,18 +451,5 @@ int pigeon_coap_transport_exchange(
     return err;
   }
 
-  uint8_t *found;
-  size_t found_len;
-
-  err = pigeon_coap_tcp_find_payload(
-      pigeon_coap_tcp_body, pigeon_coap_tcp_body_len, &found, &found_len
-  );
-  if (err) {
-    return err;
-  }
-
-  *rsp_payload = found;
-  *rsp_payload_len = found_len;
-
-  return 0;
+  return pigeon_coap_read_body(rsp_code, pigeon_coap_tcp_body, pigeon_coap_tcp_body_len, rsp);
 }

@@ -6,6 +6,7 @@
 #include <zephyr/net/coap.h>
 
 #include "pigeon_internal.h"
+#include "pigeon_shadow_wire.h"
 
 /*
  * Shared internals of the CoAP connector: a transport-agnostic core
@@ -19,18 +20,26 @@
 #define PIGEON_COAP_HOST_MAX 128
 #define PIGEON_COAP_PATH_MAX 128
 #define PIGEON_COAP_PORT_MAX 6
-/* Request/response frame ceiling. The request side must fit a full batched
- * telemetry body (built and sized by pigeon_core.c -- see
- * PIGEON_TELEMETRY_BODY_MAX in pigeon_internal.h) plus CoAP framing: 384
- * bytes of headroom comfortably covers the option caps above (Uri-Path
- * segments up to PIGEON_COAP_PATH_MAX, Content-Format, payload marker, and
- * either transport's message header). The 640 floor preserves response
- * headroom for shadow GETs even when CONFIG_PIGEON_TELEMETRY_MAX_KEYS is
- * configured tiny. Note the transports' request buffers live on the
- * caller's stack, so this scales that stack cost with
- * CONFIG_PIGEON_TELEMETRY_MAX_KEYS (~1.7KB at the default 8). */
-#define PIGEON_COAP_MSG_MAX MAX(640, PIGEON_TELEMETRY_BODY_MAX + 384)
-#define PIGEON_COAP_CONFIG_MAX 256
+/* A shadow report body: current_config verbatim plus the fixed framing and an 11-character
+ * int32 (49 bytes), with the NUL. */
+#define PIGEON_COAP_REPORT_BODY_MAX (CONFIG_PIGEON_SHADOW_CONFIG_MAX + 64)
+/* Request frame ceiling: the larger of a full telemetry body (built and
+ * sized by pigeon_core.c -- see PIGEON_TELEMETRY_BODY_MAX in
+ * pigeon_internal.h) and a shadow report, plus CoAP framing: 384 bytes of
+ * headroom comfortably covers the option caps above (Uri-Path segments up
+ * to PIGEON_COAP_PATH_MAX, Content-Format, Block2, Block1, payload marker, and
+ * either transport's message header). */
+#define PIGEON_COAP_REQ_MAX (MAX(PIGEON_TELEMETRY_BODY_MAX, PIGEON_COAP_REPORT_BODY_MAX) + 384)
+#if defined(CONFIG_PIGEON_COAP_TRANSPORT_UDP)
+/* Response datagram ceiling: one block of the size the shadow GET asks for, plus a message
+ * header, token and options. Every other answer here (an empty 2.xx, the report's 16-byte block,
+ * a diagnostic) undercuts it, and a larger one could not cross the nRF9160's datagram anyway. */
+#define PIGEON_COAP_RSP_MAX (CONFIG_PIGEON_COAP_BLOCK2_SIZE + 64)
+#else
+/* Response frame ceiling: a whole shadow document (pigeon_shadow_wire.h), which RFC 8323 sends
+ * in one frame since the TCP GET never asks for blocks, plus a header, token and options. */
+#define PIGEON_COAP_RSP_MAX (PIGEON_SHADOW_DOC_MAX + 64)
+#endif
 
 #if defined(CONFIG_PIGEON_LOG_UPLOAD)
 /* Block1 payload size for the log upload (RFC 7959 szx 5). Block-wise
@@ -68,17 +77,65 @@
 /*
  * Per-request extras for pigeon_coap_append_request_options() and
  * pigeon_coap_transport_exchange() below. NULL means the shape every
- * request but the log upload uses: a JSON body, no block-wise transfer.
+ * request but the log upload and the shadow GET uses: a JSON body, no
+ * block-wise transfer.
  */
 struct pigeon_coap_req_opts {
   /* COAP_CONTENT_FORMAT_APP_*, appended only when a payload follows. */
   uint16_t content_format;
+  /* A Block2 option value (RFC 7959 sec 2.2: num << 4 | szx) to ask for one block of the
+   * response. Encoded by the caller rather than through a coap_block_context, because
+   * Zephyr's helper reads the method from where an RFC 7252 header keeps it, which an
+   * RFC 8323 frame does not. */
+  bool has_block2;
+  uint32_t block2;
   /* State for one block of a multi-block request body, or NULL for a
    * request that fits a single message. The option append reads it and
    * never advances it -- stepping ctx->current between blocks belongs to
    * the caller driving the sequence. */
   struct coap_block_context *block1;
 };
+
+/* RFC 7252 sec 5.10.6: an ETag is one to eight bytes. */
+#define PIGEON_COAP_ETAG_MAX 8
+
+/*
+ * One response as the core reads it. payload points into transport-owned
+ * static storage valid until the next exchange, and is NULL when the
+ * response carried none. Of the options only the three a block-wise
+ * response needs are kept.
+ */
+struct pigeon_coap_rsp {
+  uint8_t code;
+  const uint8_t *payload;
+  size_t payload_len;
+  bool has_block2;
+  uint32_t block2;
+  bool has_size2;
+  uint32_t size2;
+  /* 0 when the response carried no ETag. */
+  uint8_t etag_len;
+  uint8_t etag[PIGEON_COAP_ETAG_MAX];
+};
+
+/*
+ * Reads a response's options and payload from body, the bytes after its
+ * header and token, in RFC 7252 sec 3.1's encoding, which RFC 8323 frames
+ * unchanged. -EBADMSG when an option runs past the body, a reserved nibble
+ * appears, or a kept option's value has an impossible length.
+ */
+int pigeon_coap_read_body(
+    uint8_t code, const uint8_t *body, size_t len, struct pigeon_coap_rsp *rsp
+);
+
+/* pigeon_coap_read_body() over a packet coap_packet_parse() accepted. */
+int pigeon_coap_read_packet(const struct coap_packet *pkt, struct pigeon_coap_rsp *rsp);
+
+/* The shadow GET's decode target and Block2 reassembly buffer (pigeon_coap.c), which the HTTPS
+ * shadow fallback in pigeon_https.c borrows under the same transport lock, so that both GETs hand
+ * out configs from one place. */
+extern struct pigeon_shadow_wire pigeon_coap_shadow_wire;
+extern uint8_t pigeon_coap_shadow_blocks[PIGEON_SHADOW_DOC_MAX];
 
 /* Parsed once (lazily) from CONFIG_PIGEON_ENDPOINT by
  * pigeon_coap_parse_endpoint() below. */
@@ -91,7 +148,8 @@ extern char pigeon_coap_path[PIGEON_COAP_PATH_MAX];
  * globals above, once. Validates the scheme against the compiled-in
  * transport (coaps+tcp:// for TCP, coaps:// for UDP/DTLS) so a config
  * minted for one transport can't be silently pointed at the other -- the
- * mismatch fails loudly at first use instead of as a connect timeout.
+ * mismatch fails loudly at first use instead of as a connect timeout (and at
+ * build time where pigeon_coap.c's BUILD_ASSERT can fold the comparison).
  */
 int pigeon_coap_parse_endpoint(void);
 
@@ -124,14 +182,19 @@ int pigeon_coap_append_request_options(
     const struct pigeon_coap_req_opts *opts
 );
 
+/* What a transport returns when the peer refused the handshake with a fatal alert. Not an errno,
+ * so no local failure on the way (a credential store answering -EACCES, say) can be read as the
+ * platform refusing this device. pigeon_coap.c answers the caller -EACCES for it. */
+#define PIGEON_COAP_HANDSHAKE_REFUSED (-0x7000)
+
 /*
  * Implemented by the compiled-in transport. Performs one full request/
  * response exchange: builds the transport's own framing around the shared
  * options (pigeon_coap_append_request_options() above), sends it, and
- * blocks for the response. On success (return 0), rsp_code holds the CoAP
- * response code, and rsp_payload/rsp_payload_len the response payload
- * region (NULL/0 when the response carried none), pointing into
- * transport-owned static storage valid until the next exchange.
+ * blocks for the response. On success (return 0), rsp holds the response
+ * as pigeon_coap_read_body() reads it. PIGEON_COAP_HANDSHAKE_REFUSED means
+ * the peer refused the handshake outright, which pigeon_coap.c treats as a
+ * refusal of the credentials.
  *
  * Callers hold the shared transport lock across this -- pigeon_coap.c's
  * public entry points do it for them. Both transports keep their session
@@ -140,8 +203,7 @@ int pigeon_coap_append_request_options(
  */
 int pigeon_coap_transport_exchange(
     uint8_t code, const char *leaf, const uint8_t *payload, size_t payload_len,
-    const struct pigeon_coap_req_opts *opts, uint8_t *rsp_code, const uint8_t **rsp_payload,
-    size_t *rsp_payload_len
+    const struct pigeon_coap_req_opts *opts, struct pigeon_coap_rsp *rsp
 );
 
 #endif /* PIDGEIOT_PIGEON_COAP_INTERNAL_H_ */

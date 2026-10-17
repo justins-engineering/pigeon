@@ -51,7 +51,7 @@ with `dovecote`:
   CoAP-over-DTLS/UDP (RFC 7252, `coaps://`) or CoAP-over-TLS/TCP (RFC 8323,
   `coaps+tcp://`). The platform terminates both on one authority and port,
   so `CONFIG_PIGEON_ENDPOINT`'s scheme must name the transport the build
-  selected.
+  selected; with GCC or Clang a mismatch is a build error.
 - `struct pigeon_shadow_doc` — `target_version`/`current_version` counters
   plus raw JSON `target_config`/`current_config` text, as returned by
   `GET /device/pigeons/:pigeon_id/shadow`.
@@ -169,8 +169,9 @@ firmware update path on top of the shadow sync above: `pigeon.h` declares
 - `pigeon_fota_apply(info)` — chunked, device-authed HTTP Range GETs
   against `<CONFIG_PIGEON_ENDPOINT>/firmware`
   (`CONFIG_PIGEON_FOTA_CHUNK_SIZE` bytes at a time, always over HTTPS: on
-  the HTTPS connector, on MQTT, and on NIDD with a dedicated Non-IP
-  context, the last two fetching from `CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT`),
+  the HTTPS connector, on MQTT, on CoAP, and on NIDD with a dedicated
+  Non-IP context, the last three fetching from
+  `CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT` with `CONFIG_PIGEON_TOKEN`),
   writing straight into MCUboot's secondary slot via Zephyr's `flash_img`
   (NCS's `dfu_target` with `CONFIG_PIGEON_FOTA_NCS`)
   as each chunk arrives — the image is never held whole in RAM. Verifies
@@ -198,6 +199,15 @@ firmware update path on top of the shadow sync above: `pigeon.h` declares
   image replaces the running one outright and no previous slot survives to
   return to. Confirming still runs there; what it cannot do is make a bad
   image recoverable without another update.
+- `pigeon_https_shadow_get(out)` / `pigeon_https_shadow_report(version,
+  config)` — with `CONFIG_PIGEON_COAP_HTTPS_SHADOW` on a CoAP build with
+  FOTA: the shadow GET and report over HTTPS, to
+  `CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT` with `CONFIG_PIGEON_TOKEN`, so a
+  device whose CoAP path is down still receives a config change, a reboot
+  or a firmware target. The same document, decode and buffers as
+  `pigeon_shadow_get()`, no static RAM of their own; a 401 or 403 is
+  `-EACCES`. When to fall back is the application's decision, and
+  telemetry and logs stay on CoAP.
 
 ### Surviving a download that goes wrong
 
@@ -297,7 +307,15 @@ ones worth knowing before reading it:
 - `CONFIG_PIGEON_CONNECTOR_HTTPS` / `CONFIG_PIGEON_CONNECTOR_COAP` /
   `CONFIG_PIGEON_CONNECTOR_MQTT` / `CONFIG_PIGEON_CONNECTOR_NIDD` — mutually
   exclusive choice of transport. CoAP then chooses
-  `CONFIG_PIGEON_COAP_TRANSPORT_TCP` (the default) or `_UDP`; MQTT chooses
+  `CONFIG_PIGEON_COAP_TRANSPORT_UDP` (the default) or `_TCP`. UDP gives up a DTLS
+  handshake after `CONFIG_PIGEON_COAP_DTLS_HANDSHAKE_TIMEOUT_SEC`
+  (31 s; the nRF91 modem's own default is documented both as none and as 123 s) and asks for the
+  shadow in blocks of `CONFIG_PIGEON_COAP_BLOCK2_SIZE` (512 bytes, RFC 7959
+  Block2), so a shadow larger than a datagram arrives. A CoAP build holds every
+  request off the air once the platform refuses its credentials, answering
+  `-EACCES`: for `CONFIG_PIGEON_COAP_AUTH_BACKOFF_FIRST_SEC` (60 s) after the
+  first refusal, doubling while refusals repeat, at most
+  `CONFIG_PIGEON_COAP_AUTH_BACKOFF_SEC` (900 s). MQTT chooses
   `CONFIG_PIGEON_MQTT_AUTH_CERT` or `_PSK`; NIDD needs
   `CONFIG_PIGEON_NIDD_CLAIM_KEY` and has `_DEDICATED_CID` (default y),
   `_RAI_IDLE_MS`, `_REPLY_WAIT_SEC`, `_SHADOW_WAIT_SEC` and
@@ -308,10 +326,23 @@ ones worth knowing before reading it:
   is an opaque binary credential the platform verifies against this
   pigeon's own stored public key, not a JWT; the connectors that
   authenticate through a PSK handshake instead (CoAP, and MQTT in PSK
-  mode) never read it, so those builds may leave it empty, unless an MQTT
-  build also enables `CONFIG_PIGEON_FOTA`: its image download is an HTTPS
-  request that carries the token. NIDD reads it only for FOTA over the IP
-  PDN.
+  mode) never read it, so those builds may leave it empty, unless they
+  also enable `CONFIG_PIGEON_FOTA`: the image download is an HTTPS request
+  that carries the token, the same one the platform keeps for the pigeon.
+  NIDD reads it only for FOTA over the IP PDN.
+- `CONFIG_PIGEON_TOKEN_ROTATION` (HTTPS, needs a settings backend, `default n`)
+  — lets the platform replace the token without a reflash. The device keeps
+  the token it rotated to in its pigeon's own settings record,
+  `pigeon/token/<first 16 characters of the pigeon id>`, outside both image
+  slots, and `CONFIG_PIGEON_TOKEN` becomes the first-boot value. The record
+  binds to the pigeon id at the end of `CONFIG_PIGEON_ENDPOINT`, not to the
+  host. Once a device has rotated, an image built without the option, or a
+  reflash that erases the settings partition, holds only a retired token.
+  No rotation starts while the shadow assigns firmware the device is not
+  running. Every such image carries the string `pigeon-token-rotation/1`,
+  from which the platform tags an uploaded image as rotation-capable. The
+  build refuses HTTP client debug logging, mbedTLS debug at level 3 or
+  above, the MCUmgr settings group, and shells that can reach the record.
 - Optional features, all `default n` unless noted:
   `CONFIG_PIGEON_WS` (a persistent push channel alongside HTTPS),
   `CONFIG_PIGEON_TELEMETRY_BATCH`, `CONFIG_PIGEON_FOTA` (with
