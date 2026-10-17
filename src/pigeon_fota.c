@@ -441,7 +441,9 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
     err = pigeon_fota_rehash_flashed(&hash_op, resume_from);
     if (err) {
       /* Can't trust what's in the slot if it can't even be read back --
-       * clear so the next attempt restarts clean. */
+       * clear so the next attempt restarts clean. -EIO rather than the
+       * driver's own code, which may be -EINVAL: callers read that as a
+       * malformed target and stop asking, when a retry starts at byte 0. */
       psa_hash_abort(&hash_op);
       (void)pigeon_fota_resume_clear();
 #if defined(CONFIG_PIGEON_FOTA_NCS)
@@ -455,7 +457,7 @@ int pigeon_fota_apply(const struct pigeon_fota_info *info) {
         pigeon_fota_flash_ctx.flash_area = NULL;
       }
 #endif
-      return err;
+      return -EIO;
     }
   }
 #endif
