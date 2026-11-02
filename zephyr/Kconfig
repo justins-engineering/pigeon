@@ -364,6 +364,15 @@ config PIGEON_HTTPS_SEC_TAG
     the image fetch cannot connect. Both default to 1, so such a build
     names at least one of them.
 
+    Where mbedTLS verifies the certificate, it checks the validity dates
+    (notBefore, notAfter) only with CONFIG_MBEDTLS_HAVE_TIME_DATE and a
+    time source, and this library configures neither. Without them a
+    certificate that has expired or is not yet valid is accepted if it
+    chains to the CA under this tag; the chain and the hostname are still
+    verified. To check dates, provide the time (SNTP on a Wi-Fi board, the
+    modem's clock read with AT+CCLK? on an nRF91) and enable that option
+    with a time callback.
+
 config PIGEON_HTTPS_NATIVE_TLS
   bool "Run TLS natively (mbedTLS) over an offloaded transport socket"
   default n
