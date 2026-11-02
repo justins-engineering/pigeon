@@ -786,7 +786,9 @@ config PIGEON_FOTA
   depends on PIGEON_CONNECTOR_HTTPS || PIGEON_CONNECTOR_MQTT || PIGEON_CONNECTOR_COAP || \
              PIGEON_CONNECTOR_NIDD
   depends on BOOTLOADER_MCUBOOT
-  depends on IMG_MANAGER
+  # A select, not a depends on: from Zephyr 4.5 the UDP coredump backend joins IMG_MANAGER's
+  # STREAM_FLASH to the HTTP_CLIENT selected below, so a dependency here is a Kconfig loop.
+  select IMG_MANAGER
   select HTTP_CLIENT if !PIGEON_FOTA_TRANSPORT_NIDD
   select PSA_CRYPTO
   select PSA_WANT_ALG_SHA_256
@@ -805,7 +807,8 @@ config PIGEON_FOTA
     shadow "reboot": true command. Off by default -- existing samples
     build unchanged, and this can only be turned on for an application
     already built under sysbuild with MCUboot (CONFIG_BOOTLOADER_MCUBOOT,
-    CONFIG_IMG_MANAGER -- see https_init's sysbuild.conf).
+    plus CONFIG_STREAM_FLASH for the IMG_MANAGER selected above -- see
+    https_init's prj.conf).
 
     The download is HTTPS on the HTTPS and MQTT connectors: a firmware
     image runs to megabytes, the device route already serves it
