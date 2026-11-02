@@ -369,9 +369,9 @@ config PIGEON_HTTPS_SEC_TAG
     time source, and this library configures neither. Without them a
     certificate that has expired or is not yet valid is accepted if it
     chains to the CA under this tag; the chain and the hostname are still
-    verified. To check dates, provide the time (SNTP on a Wi-Fi board, the
-    modem's clock read with AT+CCLK? on an nRF91) and enable that option
-    with a time callback.
+    verified. To check dates, enable that option and set Zephyr's realtime
+    clock, which mbedTLS reads through time(), from a time source: SNTP on
+    a Wi-Fi board, the modem's clock read with AT+CCLK? on an nRF91.
 
 config PIGEON_HTTPS_NATIVE_TLS
   bool "Run TLS natively (mbedTLS) over an offloaded transport socket"
