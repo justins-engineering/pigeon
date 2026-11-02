@@ -46,7 +46,7 @@ size_t pigeon_log_records_take(struct ring_buf *rb, uint8_t *out, size_t room) {
     if (len > room - used) {
       break;
     }
-    (void)ring_buf_get(rb, NULL, sizeof(header));
+    (void)ring_buf_get(rb, header, sizeof(header));
     (void)ring_buf_get(rb, out + used, (uint32_t)len);
     used += len;
   }
