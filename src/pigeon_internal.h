@@ -106,6 +106,10 @@ int pigeon_mqtt_register_psk(void);
 bool pigeon_fota_download_running(void);
 #endif
 
+/* Implemented by pigeon_https.c; called by pigeon_init() on an HTTPS connector build. Returns 0
+ * when endpoint's scheme is exactly https://, else logs the scheme it found and returns -EINVAL. */
+int pigeon_https_check_scheme(const char *endpoint);
+
 #if defined(CONFIG_PIGEON_CONNECTOR_NIDD)
 /* Implemented by pigeon_nidd.c; called by pigeon_init() because the PDP context can only be
  * configured before the attach. */

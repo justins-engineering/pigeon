@@ -42,12 +42,30 @@ LOG_MODULE_DECLARE(pigeon, CONFIG_PIGEON_LOG_LEVEL);
  * builds point this at its own symbol instead, and the mismatch cannot happen
  * silently: the two are different strings with different Kconfig help.
  */
+#define PIGEON_HTTPS_SCHEME "https"
+
 #if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
 #define PIGEON_HTTPS_ENDPOINT        CONFIG_PIGEON_ENDPOINT
 #define PIGEON_HTTPS_ENDPOINT_SYMBOL "CONFIG_PIGEON_ENDPOINT"
+#define PIGEON_HTTPS_ENDPOINT_USER   "the HTTPS connector"
+
+/* Another connector's endpoint would dial 443 and fail as an unreachable host, so a literal one is
+ * a build error where the compiler folds the comparison (GCC and Clang), and
+ * pigeon_https_check_scheme() refuses it at pigeon_init() elsewhere. An empty endpoint is an
+ * unprovisioned build and stays legal. */
+#if defined(__GNUC__)
+BUILD_ASSERT(
+    sizeof(CONFIG_PIGEON_ENDPOINT) == 1 ||
+        __builtin_strncmp(
+            CONFIG_PIGEON_ENDPOINT, PIGEON_HTTPS_SCHEME "://", sizeof(PIGEON_HTTPS_SCHEME "://") - 1
+        ) == 0,
+    "CONFIG_PIGEON_ENDPOINT must start with https:// on an HTTPS connector build"
+);
+#endif
 #else
 #define PIGEON_HTTPS_ENDPOINT        CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT
 #define PIGEON_HTTPS_ENDPOINT_SYMBOL "CONFIG_PIGEON_FOTA_HTTPS_ENDPOINT"
+#define PIGEON_HTTPS_ENDPOINT_USER   "the HTTPS image fetch"
 
 /* Both halves of a firmware fetch have to be there for one to work at all,
  * and neither can be checked at run time without having already committed a
@@ -144,6 +162,29 @@ static char pigeon_https_body[PIGEON_HTTPS_RECV_BUF_LEN];
 static struct pigeon_shadow_wire pigeon_https_shadow;
 #endif /* CONFIG_PIGEON_CONNECTOR_HTTPS */
 
+int pigeon_https_check_scheme(const char *endpoint) {
+  const char *scheme_end = strstr(endpoint, "://");
+
+  if (!scheme_end) {
+    LOG_ERR(PIGEON_HTTPS_ENDPOINT_SYMBOL " missing scheme: %s", endpoint);
+    return -EINVAL;
+  }
+
+  size_t scheme_len = (size_t)(scheme_end - endpoint);
+
+  if (scheme_len != strlen(PIGEON_HTTPS_SCHEME) ||
+      strncmp(endpoint, PIGEON_HTTPS_SCHEME, scheme_len) != 0) {
+    LOG_ERR(
+        PIGEON_HTTPS_ENDPOINT_SYMBOL " scheme %.*s:// does not match " PIGEON_HTTPS_ENDPOINT_USER
+        ", which speaks " PIGEON_HTTPS_SCHEME ":// only",
+        (int)scheme_len, endpoint
+    );
+    return -EINVAL;
+  }
+
+  return 0;
+}
+
 /* Splits the endpoint above ("https://host[:port]/path...") into
  * pigeon_https_host / pigeon_https_path once. */
 static int pigeon_https_parse_endpoint(void) {
@@ -152,14 +193,13 @@ static int pigeon_https_parse_endpoint(void) {
   }
 
   const char *endpoint = PIGEON_HTTPS_ENDPOINT;
-  const char *scheme_end = strstr(endpoint, "://");
+  int err = pigeon_https_check_scheme(endpoint);
 
-  if (!scheme_end) {
-    LOG_ERR(PIGEON_HTTPS_ENDPOINT_SYMBOL " missing scheme: %s", endpoint);
-    return -EINVAL;
+  if (err) {
+    return err;
   }
 
-  const char *host_start = scheme_end + 3;
+  const char *host_start = endpoint + sizeof(PIGEON_HTTPS_SCHEME "://") - 1;
   const char *path_start = strchr(host_start, '/');
   size_t host_len = path_start ? (size_t)(path_start - host_start) : strlen(host_start);
 

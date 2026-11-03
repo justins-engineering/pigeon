@@ -215,6 +215,18 @@ int pigeon_init(const struct pigeon_config* config) {
   }
 #endif
 
+#if defined(CONFIG_PIGEON_CONNECTOR_HTTPS)
+  /* Here rather than at the first request, where another connector's endpoint fails only as a
+   * failed connect on every resolved address. */
+  {
+    int scheme_err = pigeon_https_check_scheme(CONFIG_PIGEON_ENDPOINT);
+
+    if (scheme_err) {
+      return scheme_err;
+    }
+  }
+#endif
+
 #if defined(CONFIG_PIGEON_CONNECTOR_HTTPS) || \
     (defined(CONFIG_PIGEON_CONNECTOR_MQTT) && defined(CONFIG_PIGEON_MQTT_AUTH_CERT))
   /* The bearer token rides HTTPS requests, and is the CONNECT password on a

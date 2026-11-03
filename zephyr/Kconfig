@@ -1713,7 +1713,9 @@ config PIGEON_ENDPOINT
   string "Pigeon Backend Endpoint"
   help
     URL of the PidgeIoT edge endpoint this device connects to: an
-    https:// REST URL for CONFIG_PIGEON_CONNECTOR_HTTPS, or -- for
+    https:// REST URL for CONFIG_PIGEON_CONNECTOR_HTTPS (any other scheme
+    a build error with GCC or Clang, and refused at pigeon_init()
+    regardless), or -- for
     CONFIG_PIGEON_CONNECTOR_COAP -- a coaps:// (RFC 7252 CoAP-over-
     DTLS/UDP, CONFIG_PIGEON_COAP_TRANSPORT_UDP) or coaps+tcp:// (RFC 8323
     CoAP-over-TLS/TCP, CONFIG_PIGEON_COAP_TRANSPORT_TCP) host; the scheme
