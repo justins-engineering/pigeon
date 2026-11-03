@@ -174,10 +174,12 @@ int pigeon_https_check_scheme(const char *endpoint) {
 
   if (scheme_len != strlen(PIGEON_HTTPS_SCHEME) ||
       strncmp(endpoint, PIGEON_HTTPS_SCHEME, scheme_len) != 0) {
+    /* The whole endpoint, not "%.*s" of the scheme: the dictionary log decoder does not consume a
+     * "*" precision's argument, so it would read the precision as the string. */
     LOG_ERR(
-        PIGEON_HTTPS_ENDPOINT_SYMBOL " scheme %.*s:// does not match " PIGEON_HTTPS_ENDPOINT_USER
-        ", which speaks " PIGEON_HTTPS_SCHEME ":// only",
-        (int)scheme_len, endpoint
+        PIGEON_HTTPS_ENDPOINT_SYMBOL " scheme mismatch: " PIGEON_HTTPS_ENDPOINT_USER
+        " speaks " PIGEON_HTTPS_SCHEME ":// only, got %s",
+        endpoint
     );
     return -EINVAL;
   }
