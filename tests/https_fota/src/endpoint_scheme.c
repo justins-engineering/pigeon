@@ -34,6 +34,23 @@ ZTEST(https_endpoint_scheme, test_https_is_accepted) {
   zassert_ok(pigeon_https_check_scheme("https" PATH));
 }
 
+/* Only the scheme is judged, so a port, a bare host or a "://" later in the path cannot trip it. */
+ZTEST(https_endpoint_scheme, test_https_with_port_is_accepted) {
+  zassert_ok(pigeon_https_check_scheme("https://example.invalid:8443/device/pigeons/1"));
+}
+
+ZTEST(https_endpoint_scheme, test_https_host_only_is_accepted) {
+  zassert_ok(pigeon_https_check_scheme("https://example.invalid"));
+}
+
+ZTEST(https_endpoint_scheme, test_https_with_scheme_in_path_is_accepted) {
+  zassert_ok(pigeon_https_check_scheme("https://example.invalid/a?next=coaps://b"));
+}
+
+ZTEST(https_endpoint_scheme, test_scheme_prefix_is_refused) {
+  zassert_equal(pigeon_https_check_scheme("httpsx" PATH), -EINVAL);
+}
+
 /* The endpoint the https_fota suite's pigeon_init() accepts. */
 ZTEST(https_endpoint_scheme, test_configured_endpoint_is_accepted) {
   zassert_ok(pigeon_https_check_scheme(CONFIG_PIGEON_ENDPOINT));
